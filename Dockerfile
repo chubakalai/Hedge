@@ -14,7 +14,9 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy the application source.
-COPY hedge.py .
+COPY --chmod=644 ht.py sp.py hedge.py ./
+
+
 
 
 # Create the mount point for the persistent volume and a non-root user,
