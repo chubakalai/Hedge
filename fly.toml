@@ -1,0 +1,19 @@
+# fly.toml app configuration file generated for dca5 on 2026-07-28T09:12:20Z
+#
+# See https://fly.io/docs/reference/configuration/ for information about how to use this file.
+#
+
+app = 'hedge'
+primary_region = 'gre'
+
+[build]
+
+[[mounts]]
+  source = 'hedge'
+  destination = '/data'
+
+[[vm]]
+  memory = '1gb'
+  cpu_kind = 'shared'
+  cpus = 1
+  memory_mb = 256
