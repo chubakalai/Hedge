@@ -4,13 +4,14 @@ Usage: python Hedge.py test      place a ~$11 order on each market and close it 
 Keys: HL_KEY = funded account or an approved API wallet (orders); HL_MAIN_KEY = the funded account itself (transfers).
 
 Strategy
-  Every day at 00:00 UTC: move TOPUP usd from spot to perp, then add a tranche. A tranche is LEV x TOPUP usd of notional
-  per market, with the mid price at that moment recorded as its entry. The entry is stored here, never read from the
+  Every day at 00:00 UTC (and only then; skipped if spot holds less than TOPUP): move TOPUP usd from spot to perp,
+  then add a tranche. A tranche is LEV x TOPUP / len(MARKETS)
+  usd of notional per market (each market locks TOPUP / len(MARKETS) of margin at LEV), with the mid price at that moment recorded as its entry. The entry is stored here, never read from the
   exchange, because closing and reopening a position moves the exchange's entry price.
   Each tranche is a long that follows a ramp on price / entry - 1: at or below -BAND it is fully closed, at or above
   +BAND it is fully open, linear in between. The ideal position is the sum of all tranches; each tick the account is
   traded to it.
-Both markets draw on the same margin, so the account is LEV x len(MARKETS) = 20x in total.
+Both markets split the margin equally, so the account is 20x in total: $2.5 each at 20x = $50 notional each.
 RISK: xyz:MSTR is thinly traded and volatile, 20x aggregate leverage can be liquidated by a small move."""
 import json, logging, math, os, sys, time
 from ht import address, post, send, secret, statuses, wire
@@ -18,15 +19,16 @@ from sp import available, transfer
 
 MARKETS = ["BTC", "xyz:MSTR"]          # coin names as the exchange spells them; "dex:COIN" = builder-deployed perp
 TOPUP = 5.0                            # usd moved from spot to perp every midnight
-LEV = 10.0                             # per market: notional of a tranche = LEV x TOPUP
+LEV = 20.0                             # per market: margin is TOPUP / len(MARKETS), notional = LEV x that
 BAND = 0.001                           # 0.1%: ramp runs from -BAND (closed) to +BAND (fully open)
 STEP = 5                               # seconds between updates
 SLIP = 0.02                            # IOC limit 2% through mid
 MIN_ORDER = 10.0                       # usd, exchange minimum (reduce-only closes are exempt)
-RETRY = 600                            # seconds before retrying a failed midnight top-up
+WINDOW = 60                            # seconds after 00:00 UTC in which the top-up may happen (retried every tick)
 DIR = os.environ.get("DATA_DIR", os.path.expanduser("~/myloc")).rstrip("/")
 STATE = os.path.join(DIR, "hedge.json")
 log = logging.getLogger("hedge")
+MAXLEV, LEVS = {}, {}                  # exchange leverage limit and the leverage actually used, by coin
 
 
 # ---- state: {"day": int, "tranches": [{"day": int, "entry": {coin: px}, "units": {coin: size}}]} ----
@@ -56,6 +58,7 @@ def markets():
         i = next(i for i, u in enumerate(meta) if u["name"] == coin)
         base = 100000 + next(k for k, d in enumerate(dexs) if d and d["name"] == dex) * 10000 if dex else 0
         out[coin] = (base + i, meta[i]["szDecimals"], dex)
+        MAXLEV[coin] = float(meta[i]["maxLeverage"])
     return out
 
 
@@ -104,22 +107,32 @@ def ideal(coin, price, st):
 
 
 def midnight(st, mk, mids, main, me):
-    """First tick of a new UTC day: top up the perp account, then record a tranche at the current mids."""
-    today = int(time.time() // 86400)
-    if st["day"] == today or time.time() < st.get("retry", 0):
+    """Only in the first WINDOW seconds after 00:00 UTC: if spot holds at least TOPUP, move it to perp and record a
+    tranche at the current mids. Less in spot: skip the day. Started or recovered later: wait for the next midnight."""
+    now = time.time()
+    today = int(now // 86400)
+    if st["day"] == today:
         return
-    amt = math.floor(min(TOPUP, available(address(main))) * 1e6) / 1e6
-    res = transfer(wire(amt), main) if amt >= 1.0 else {"status": "skipped: spot balance below 1 usd"}
-    if res.get("status") != "ok":
-        st["retry"] = time.time() + RETRY
-        log.error("top-up failed, no tranche opened, retry in %ds: %s", RETRY, json.dumps(res))
+    if now % 86400 > WINDOW:                                      # not midnight: no top-up today
+        st["day"] = today
+        store(st)
+        log.info("outside the midnight window, no top-up today")
+        return
+    free = available(address(main))
+    if free < TOPUP:
+        st["day"] = today
+        store(st)
+        log.warning("spot has %.2f usd, less than %.2f: no top-up, no tranche today", free, TOPUP)
+        return
+    res = transfer(wire(TOPUP), main)
+    if res.get("status") != "ok":                                 # retried next tick while the window lasts
+        log.error("top-up failed: %s", json.dumps(res))
         return
     st["tranches"].append({"day": today, "entry": dict(mids),
-                           "units": {c: LEV * amt / mids[c] for c in mk}})
+                           "units": {c: LEVS[c] * TOPUP / len(mk) / mids[c] for c in mk}})
     st["day"] = today
-    st.pop("retry", None)
     store(st)
-    log.info("midnight: moved %.2f usd, tranche %d entries %s", amt, len(st["tranches"]), json.dumps(mids))
+    log.info("midnight: moved %.2f usd, tranche %d entries %s", TOPUP, len(st["tranches"]), json.dumps(mids))
 
 
 def tick(st, mk, main, me):
@@ -167,15 +180,19 @@ def run():
     if role.get("role") == "agent":
         me = role["data"]["user"]
     mk = markets()
+    for c in mk:
+        LEVS[c] = min(LEV, MAXLEV[c])
+        if LEVS[c] < LEV:
+            log.warning("%s allows only %.0fx, using it instead of %.0fx", c, LEVS[c], LEV)
     log.info("start account %s markets %s", me, {c: m[0] for c, m in mk.items()})
     if "test" in sys.argv:
         sys.exit(0 if test(mk, me) else 1)
     main = int(secret("HL_MAIN_KEY"), 16)
     for coin, (idx, _, _) in mk.items():                          # leverage: cross first, isolated if refused
         for cross in (True, False):
-            res = send({"type": "updateLeverage", "asset": idx, "isCross": cross, "leverage": int(LEV)}, KEY)
+            res = send({"type": "updateLeverage", "asset": idx, "isCross": cross, "leverage": int(LEVS[coin])}, KEY)
             if res.get("status") == "ok":
-                log.info("%s leverage %dx %s", coin, LEV, "cross" if cross else "isolated")
+                log.info("%s leverage %dx %s", coin, LEVS[coin], "cross" if cross else "isolated")
                 break
         else:
             log.error("%s leverage not set: %s", coin, json.dumps(res))
