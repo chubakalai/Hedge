@@ -26,6 +26,9 @@ Orders (maker first)
   better than the mid by more than the fee. When the needed order changes (side, or size by more than REPRICE_TOL) the old order is cancelled and a new one placed;
   price drift alone does not reprice it, that would only throw away its queue position.
   If the need is still open after FILL_WAIT seconds, the order is cancelled and the remainder is taken with an IOC order.
+  Ledger: every exchange fill is stored in fills.jsonl with the mid at the moment the need began (shortfall in bp vs that
+  mid, fee, maker or taker, seconds to fill) next to what an IOC order at that moment would have cost (half the spread
+  plus the taker fee). The panel shows both, so the maker rule can be judged on real fills.
   Touch is not fill (queue position), and a maker fill can be adverse selection: the offset is an estimate, not a promise."""
 import base64, hmac, json, logging, math, os, sys, threading, time
 from collections import deque
@@ -43,6 +46,9 @@ REPRICE_TOL = 0.05                                   # a resting order is replac
 EMP_MIN = 1200                                       # seconds of history before the empirical quantile is used
 LONG_SPAN = 3600                                     # seconds of price history kept for the offset
 LONG = deque()                                       # (time, price)
+TAKER_FEE = 0.00045                                  # 0.045%: base taker fee, only used for the IOC benchmark
+EP = {"ref": None, "since": None, "bench": None}     # current/last episode: mid when the need began, when, IOC benchmark cost in bp
+FILLS, SEEN, LEDGER = [], set(), {"ms": 0}           # fills (this bot only), their ids, where to resume the fill query
 WORK = {"side": None, "since": None, "off": None}    # current need: side, when it began, last offset
 KNOTS = [(-3, 0.0), (-1, 1.0), (0, 0.5), (1, 0.0), (3, 1.0)]   # (z, fraction of the ideal position hedged)
 SIGMA_FLOOR = 0.0002                                 # sigma is at least 0.02% of price, so a dead-flat market cannot flip the hedge
@@ -52,6 +58,7 @@ SLIP = 0.01                                          # IOC limit 1% through mid
 MIN_ORDER = 10.0                                     # usd, exchange minimum (reduce-only closes are exempt)
 DIR = os.environ.get("DATA_DIR", os.path.expanduser("~/myloc")).rstrip("/")
 STATE = os.path.join(DIR, "hedge.json")
+FILLS_FILE = os.path.join(DIR, "fills.jsonl")
 PORT = int(os.environ.get("HTTP_PORT", "8000"))
 log = logging.getLogger("hedge")
 LOCK = threading.Lock()
@@ -178,6 +185,81 @@ def offset(buy, cfg):
     return max(MIN_OFFSET, min(MAX_OFFSET, d))
 
 
+# ---- execution ledger ----
+def load_fills():
+    try:
+        with open(FILLS_FILE) as h:
+            for line in h:
+                try:
+                    FILLS.append(json.loads(line))
+                    SEEN.add(FILLS[-1]["tid"])
+                except (ValueError, KeyError):
+                    pass
+    except OSError:
+        pass
+    LEDGER["ms"] = int(((FILLS[-1]["t"] - 120) if FILLS else time.time()) * 1000)
+    del FILLS[:-5000]
+
+
+def ledger_update(me):
+    """Pull new fills from the exchange and file them against the current episode (the need that is, or last was, open)."""
+    new = []
+    for f in post("/info", {"type": "userFillsByTime", "user": me, "startTime": LEDGER["ms"]}):
+        tid = str(f.get("tid") or f.get("hash"))
+        if f["coin"] != COIN or tid in SEEN:
+            continue
+        SEEN.add(tid)
+        new.append({"t": f["time"] / 1000, "side": f["side"], "sz": float(f["sz"]), "px": float(f["px"]),
+                    "fee": float(f.get("fee", 0)), "taker": bool(f.get("crossed")), "ref": EP["ref"],
+                    "since": EP["since"], "bench": EP["bench"], "tid": tid})
+    if new:
+        os.makedirs(DIR, exist_ok=True)
+        with open(FILLS_FILE, "a") as h:
+            h.writelines(json.dumps(r) + "\n" for r in new)
+        FILLS.extend(new)
+        del FILLS[:-5000]
+        LEDGER["ms"] = int(max(r["t"] for r in new) * 1000) - 120000
+        for r in new:
+            log.info("ledger %s %s %.5f @ %.1f %s shortfall %+.2f bp fee %.2f bp", COIN, "BUY" if r["side"] == "B" else "SELL",
+                     r["sz"], r["px"], "TAKER" if r["taker"] else "maker",
+                     (1 if r["side"] == "B" else -1) * (r["px"] / r["ref"] - 1) * 1e4 if r["ref"] else 0.0,
+                     r["fee"] / (r["px"] * r["sz"]) * 1e4)
+
+
+def bench_bps(price):
+    """What an IOC order right now would cost vs the mid: half the spread plus the taker fee, in bp."""
+    try:
+        b = post("/info", {"type": "l2Book", "coin": COIN})["levels"]
+        half = (float(b[1][0]["px"]) - float(b[0][0]["px"])) / 2 / price
+    except Exception:
+        half = 0.0
+    return (half + TAKER_FEE) * 1e4
+
+
+def stats(cut):
+    """Size-weighted shortfall, fee, net cost (bp of notional), seconds to fill, for all / maker / taker fills since cut."""
+    rows = [r for r in FILLS if r["t"] >= cut and r.get("ref")]
+    out = {}
+    for k, sel in (("all", lambda r: True), ("maker", lambda r: not r["taker"]), ("taker", lambda r: r["taker"])):
+        N = sh = fe = tt = tw = 0.0
+        c = 0
+        for r in rows:
+            if not sel(r):
+                continue
+            n = r["px"] * r["sz"]
+            N, c = N + n, c + 1
+            sh += (1 if r["side"] == "B" else -1) * (r["px"] / r["ref"] - 1) * 1e4 * n
+            fe += r["fee"] * 1e4
+            if r.get("since"):
+                tt, tw = tt + (r["t"] - r["since"]) * n, tw + n
+        out[k] = {"n": N, "cnt": c, "short": sh / N if N else 0, "fee": fe / N if N else 0,
+                  "net": (sh + fe) / N if N else 0, "ttf": tt / tw if tw else 0}
+    N = out["all"]["n"]
+    out["bench"] = sum(r["px"] * r["sz"] * (r.get("bench") or 0) for r in rows) / N if N else 0
+    out["saved"] = (out["bench"] - out["all"]["net"]) * N / 1e4
+    return out
+
+
 def work(me, price, have, want, cfg, now):
     """Move the exchange position from have to want: resting post-only order, replaced when stale, taker after FILL_WAIT."""
     gap = round(want - have, X["dec"])
@@ -196,6 +278,7 @@ def work(me, price, have, want, cfg, now):
         return
     if WORK["side"] != buy or WORK["since"] is None:
         WORK.update(side=buy, since=now)
+        EP.update(ref=price, since=now, bench=bench_bps(price))
     reduce_only = have * gap < 0 and abs(gap) <= abs(have)
     if now - WORK["since"] >= FILL_WAIT:
         log.info("not filled after %d s, crossing the spread", FILL_WAIT)
@@ -245,6 +328,10 @@ def tick(st, me):
     cfg = st["cfg"]
     price, have, equity = snapshot(me)
     now = time.time()
+    try:
+        ledger_update(me)
+    except Exception as e:
+        log.warning("ledger update failed: %s", e)
     HIST.append((now, price))
     LONG.append((now, price))
     while LONG[0][0] < now - LONG_SPAN:
@@ -266,7 +353,8 @@ def tick(st, me):
     with LOCK:
         VIEW.update(ts=time.time(), price=price, entry=entry, equity=equity, ideal=S, hedge=have, want=want,
                     frac=frac, z=z, offset=WORK["off"], work_side=WORK["side"], work_age=None if WORK["since"] is None else now - WORK["since"], sigma=sigma, ready=ready, leverage=abs(have) * price / equity if equity > 0 else 0.0,
-                    ideal_lev=S * price / equity if equity > 0 else 0.0, cfg=dict(cfg), maxlev=X["maxlev"], error=None)
+                    ideal_lev=S * price / equity if equity > 0 else 0.0, cfg=dict(cfg), maxlev=X["maxlev"], error=None,
+                    ledger={"day": stats(now - 86400), "all": stats(0)})
 
 
 def test(me):
@@ -292,8 +380,9 @@ body{font:15px system-ui,sans-serif;background:var(--bg);color:var(--fg);max-wid
 .g{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.6rem}.c{background:var(--card);border-radius:8px;padding:.7rem}
 .c b{display:block;font-size:1.25rem;margin-top:.2rem}.m{color:var(--mut);font-size:.8rem}
 label{display:block;margin:.6rem 0 .2rem}input,button{font:inherit;padding:.4rem;border-radius:6px;border:1px solid var(--mut);background:var(--bg);color:var(--fg)}
-button{margin-top:.8rem;cursor:pointer}</style>
+button{margin-top:.8rem;cursor:pointer}table{width:100%;border-collapse:collapse}td,th{text-align:right;padding:.2rem}td:first-child,th:first-child{text-align:left}</style>
 <h2>BTC hedge</h2><div class=g id=g></div><p class=m id=u></p>
+<h3>Execution ledger</h3><div id=lg></div>
 <h3>Configuration</h3><form id=f onsubmit="return save(event)">
 <label>Rule</label><select id=mode><option value=ramp>ramp</option><option value=whipsaw>whipsaw</option></select>
 <label>Ramp band in % of price (0 = all or nothing at the entry)</label><input id=band type=number step=any min=0 max=5>
@@ -306,11 +395,14 @@ button{margin-top:.8rem;cursor:pointer}</style>
 <script>
 let first=true;const $=i=>document.getElementById(i),n=(x,d)=>Number(x).toFixed(d);
 function card(t,v,s){return '<div class=c><span class=m>'+t+'</span><b>'+v+'</b><span class=m>'+(s||'')+'</span></div>'}
+function row(k,x,t){return '<tr><td>'+k+'</td>'+(x.n?'<td>'+n(x.n/t*100,0)+'%</td><td>'+n(x.short,2)+'</td><td>'+n(x.fee,2)+'</td><td>'+n(x.net,2)+'</td><td>'+n(x.ttf,0)+'</td>':'<td colspan=5>-</td>')+'</tr>'}
+function led(t,s){if(!s||!s.all.n)return '<p class=m>'+t+': no fills yet</p>';return '<p><b>'+t+'</b> - '+s.all.cnt+' fills, $'+n(s.all.n,0)+' traded</p><table><tr><th></th><th>share</th><th>shortfall bp</th><th>fee bp</th><th>net bp</th><th>fill s</th></tr>'+row('all',s.all,s.all.n)+row('maker',s.maker,s.all.n)+row('taker',s.taker,s.all.n)+'</table><p class=m>IOC at the decision would have cost '+n(s.bench,2)+' bp; saved $'+n(s.saved,4)+'</p>'}
 async function poll(){try{const d=await (await fetch('/api/state')).json();if(!d.price){$('u').textContent='waiting for first update';return}
 $('g').innerHTML=card('Price',n(d.price,1))+card('Average entry (ideal)',n(d.entry,1),'z '+n(d.z,2)+' - sd '+n(d.sigma,1))
 +card('Margin (equity)','$'+n(d.equity,4))+card('Effective leverage',n(d.leverage,2)+'x','ideal '+n(d.ideal_lev,2)+'x')
 +card('Working order',d.work_side===null?'none':(d.work_side?'buy':'sell')+' '+n(d.work_age||0,0)+'s','offset '+(d.offset==null?'-':n(d.offset*100,3)+'%'))+card('Hedged position',n(d.hedge,5)+' BTC','$'+n(d.hedge*d.price,2)+' - target '+n(d.want,5))
 +card('Ideal position',n(d.ideal,5)+' BTC','$'+n(d.ideal*d.price,2)+' - hedged '+n(d.frac*100,1)+'%');
+if(d.ledger)$('lg').innerHTML=led('Last 24 h',d.ledger.day)+led('All time',d.ledger.all);
 $('u').textContent='updated '+new Date(d.ts*1000).toLocaleTimeString()+(d.ready?'':' - warming up, not trading yet')+(d.error?' - ERROR: '+d.error:'');
 if(first){$('mode').value=d.cfg.mode;$('band').value=n(d.cfg.band*100,4);$('shape').value=d.cfg.shape;$('window').value=d.cfg.window;$('fp').value=n(d.cfg.fill_prob*100,0);$('lev').value=d.cfg.lev;$('step').value=d.cfg.step;first=false}}catch(e){$('u').textContent='connection lost'}}
 async function save(e){e.preventDefault();const r=await fetch('/api/config',{method:'POST',body:JSON.stringify({mode:$('mode').value,band:$('band').value/100,shape:$('shape').value,window:+$('window').value,fill_prob:$('fp').value/100,lev:+$('lev').value,step:+$('step').value})});
@@ -398,6 +490,7 @@ def run():
         sys.exit(0 if test(me) else 1)
     PASSWORD = secret("WEB_PASS")
     st = load()
+    load_fills()
     if st["S"] is None and "--adopt" not in sys.argv:
         _, have, _ = snapshot(me)
         if have:
