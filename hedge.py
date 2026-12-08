@@ -48,6 +48,7 @@ LONG_SPAN = 3600                                     # seconds of price history 
 LONG = deque()                                       # (time, price)
 TAKER_FEE = 0.00045                                  # 0.045%: base taker fee, only used for the IOC benchmark
 EP = {"ref": None, "since": None, "bench": None}     # current/last episode: mid when the need began, when, IOC benchmark cost in bp
+ORD = {}                                             # oid -> the need (ref, since, bench) it was placed for
 FILLS, SEEN, LEDGER = [], set(), {"ms": 0}           # fills (this bot only), their ids, where to resume the fill query
 WORK = {"side": None, "since": None, "off": None}    # current need: side, when it began, last offset
 KNOTS = [(-3, 0.0), (-1, 1.0), (0, 0.5), (1, 0.0), (3, 1.0)]   # (z, fraction of the ideal position hedged)
@@ -109,6 +110,7 @@ def order(price, size, buy, reduce_only):
     for s in statuses(res) or [{"error": json.dumps(res)}]:
         if "filled" in s:
             log.info("FILLED size %s avg %s", s["filled"].get("totalSz"), s["filled"].get("avgPx"))
+            track(s["filled"].get("oid"), "taker")
         else:
             log.error("order: %s", json.dumps(s))
     return res
@@ -130,6 +132,15 @@ def set_leverage(lev):
     return False
 
 
+def track(oid, kind):
+    """Remember which need an order belongs to, so its fills are judged against the right decision mid."""
+    if oid is None:
+        return
+    ORD[oid] = {"ref": EP["ref"], "since": EP["since"], "bench": EP["bench"], "placed": time.time(), "kind": kind}
+    while len(ORD) > 500:
+        ORD.pop(next(iter(ORD)))
+
+
 def maker(px, size, buy, reduce_only):
     """One post-only limit order. Returns its oid when it rests, else None (it would have crossed, or was refused)."""
     pxs = wire(float("%.5g" % px))
@@ -139,9 +150,11 @@ def maker(px, size, buy, reduce_only):
     for s in statuses(res) or [{"error": json.dumps(res)}]:
         if "resting" in s:
             log.info("RESTING oid %s", s["resting"]["oid"])
+            track(s["resting"]["oid"], "maker")
             return s["resting"]["oid"]
         if "filled" in s:
             log.info("FILLED size %s avg %s", s["filled"].get("totalSz"), s["filled"].get("avgPx"))
+            track(s["filled"].get("oid"), "maker")
         else:
             log.warning("maker order not placed: %s", json.dumps(s))
     return None
@@ -209,9 +222,14 @@ def ledger_update(me):
         if f["coin"] != COIN or tid in SEEN:
             continue
         SEEN.add(tid)
+        o = ORD.get(f.get("oid")) or {}                  # exact attribution: the need this very order was placed for
+        if not o:
+            log.warning("fill of oid %s is not one of this bot's orders (manual or test order, or placed before a restart): "
+                        "stored, left out of the statistics", f.get("oid"))
         new.append({"t": f["time"] / 1000, "side": f["side"], "sz": float(f["sz"]), "px": float(f["px"]),
-                    "fee": float(f.get("fee", 0)), "taker": bool(f.get("crossed")), "ref": EP["ref"],
-                    "since": EP["since"], "bench": EP["bench"], "tid": tid})
+                    "fee": float(f.get("fee", 0)), "taker": bool(f.get("crossed")), "ref": o.get("ref"),
+                    "since": o.get("since"), "bench": o.get("bench"), "placed": o.get("placed"), "oid": f.get("oid"),
+                    "tid": tid})
     if new:
         os.makedirs(DIR, exist_ok=True)
         with open(FILLS_FILE, "a") as h:
@@ -254,6 +272,7 @@ def stats(cut):
                 tt, tw = tt + (r["t"] - r["since"]) * n, tw + n
         out[k] = {"n": N, "cnt": c, "short": sh / N if N else 0, "fee": fe / N if N else 0,
                   "net": (sh + fe) / N if N else 0, "ttf": tt / tw if tw else 0}
+    out["foreign"] = sum(1 for r in FILLS if r["t"] >= cut and not r.get("ref"))
     N = out["all"]["n"]
     out["bench"] = sum(r["px"] * r["sz"] * (r.get("bench") or 0) for r in rows) / N if N else 0
     out["saved"] = (out["bench"] - out["all"]["net"]) * N / 1e4
@@ -281,7 +300,7 @@ def work(me, price, have, want, cfg, now):
         EP.update(ref=price, since=now, bench=bench_bps(price))
     reduce_only = have * gap < 0 and abs(gap) <= abs(have)
     if now - WORK["since"] >= FILL_WAIT:
-        log.info("not filled after %d s, crossing the spread", FILL_WAIT)
+        log.info("need began %.0f s ago and is not filled, crossing the spread", now - WORK["since"])
         order(price, abs(gap), buy, reduce_only)
         return
     d = offset(buy, cfg)
@@ -396,7 +415,7 @@ button{margin-top:.8rem;cursor:pointer}table{width:100%;border-collapse:collapse
 let first=true;const $=i=>document.getElementById(i),n=(x,d)=>Number(x).toFixed(d);
 function card(t,v,s){return '<div class=c><span class=m>'+t+'</span><b>'+v+'</b><span class=m>'+(s||'')+'</span></div>'}
 function row(k,x,t){return '<tr><td>'+k+'</td>'+(x.n?'<td>'+n(x.n/t*100,0)+'%</td><td>'+n(x.short,2)+'</td><td>'+n(x.fee,2)+'</td><td>'+n(x.net,2)+'</td><td>'+n(x.ttf,0)+'</td>':'<td colspan=5>-</td>')+'</tr>'}
-function led(t,s){if(!s||!s.all.n)return '<p class=m>'+t+': no fills yet</p>';return '<p><b>'+t+'</b> - '+s.all.cnt+' fills, $'+n(s.all.n,0)+' traded</p><table><tr><th></th><th>share</th><th>shortfall bp</th><th>fee bp</th><th>net bp</th><th>fill s</th></tr>'+row('all',s.all,s.all.n)+row('maker',s.maker,s.all.n)+row('taker',s.taker,s.all.n)+'</table><p class=m>IOC at the decision would have cost '+n(s.bench,2)+' bp; saved $'+n(s.saved,4)+'</p>'}
+function led(t,s){if(!s||!s.all.n)return '<p class=m>'+t+': no fills yet</p>';return '<p><b>'+t+'</b> - '+s.all.cnt+' fills, $'+n(s.all.n,0)+' traded</p><table><tr><th></th><th>share</th><th>shortfall bp</th><th>fee bp</th><th>net bp</th><th>fill s</th></tr>'+row('all',s.all,s.all.n)+row('maker',s.maker,s.all.n)+row('taker',s.taker,s.all.n)+'</table><p class=m>IOC at the decision would have cost '+n(s.bench,2)+' bp; saved $'+n(s.saved,4)+(s.foreign?' - '+s.foreign+' fill(s) not from this bot, left out':'')+'</p>'}
 async function poll(){try{const d=await (await fetch('/api/state')).json();if(!d.price){$('u').textContent='waiting for first update';return}
 $('g').innerHTML=card('Price',n(d.price,1))+card('Average entry (ideal)',n(d.entry,1),'z '+n(d.z,2)+' - sd '+n(d.sigma,1))
 +card('Margin (equity)','$'+n(d.equity,4))+card('Effective leverage',n(d.leverage,2)+'x','ideal '+n(d.ideal_lev,2)+'x')
