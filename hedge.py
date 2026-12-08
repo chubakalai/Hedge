@@ -11,15 +11,21 @@ Model
       S* = equity x LEV / price.
   Equity above the ideal: S grows to S*, entry becomes the size-weighted average of the old entry and the price now.
   Equity below the ideal: S shrinks to S*, entry stays.
-  The exchange position (the hedge) follows the ideal along a ramp on r = price / entry - 1:
-      0 at r <= -BAND/2, S at r >= +BAND/2, linear between.   hedge = S x ramp(r)
-  Because a gain raises equity, which raises S and the entry, the hedge never quite reaches 100% on the way up."""
+  The exchange position (the hedge) is S x f(z), a whipsaw on z = (price - entry) / sigma, sigma = std of the price
+  over the last WINDOW seconds (default 5 min). Knots (z, f): (-3,0) (-1,1) (0,0.5) (+1,0) (+3,1), constant beyond
+  +-3, linear or cosine-smoothed in between. Few trades inside the range, so little spread and slippage paid.
+  No trading until WARMUP seconds of price history exist."""
 import base64, hmac, json, logging, math, os, sys, threading, time
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ht import address, post, send, secret, statuses, wire
 
 COIN = "BTC"
-DEFAULTS = {"band": 0.002, "lev": 10.0, "step": 5}   # band = full ramp width (0.2% = -0.1% .. +0.1%), lev, seconds per tick
+DEFAULTS = {"lev": 10.0, "step": 5, "shape": "linear", "window": 300}   # leverage, seconds per tick, linear|smooth, sigma window s
+KNOTS = [(-3, 0.0), (-1, 1.0), (0, 0.5), (1, 0.0), (3, 1.0)]   # (z, fraction of the ideal position hedged)
+SIGMA_FLOOR = 0.0002                                 # sigma is at least 0.02% of price, so a dead-flat market cannot flip the hedge
+WARMUP = 60                                          # seconds of history needed before any trading
+HIST = deque()                                       # (time, price) over the last WINDOW seconds
 SLIP = 0.01                                          # IOC limit 1% through mid
 MIN_ORDER = 10.0                                     # usd, exchange minimum (reduce-only closes are exempt)
 DIR = os.environ.get("DATA_DIR", os.path.expanduser("~/myloc")).rstrip("/")
@@ -31,7 +37,7 @@ VIEW = {}                                            # latest numbers for the we
 X = {}                                               # exchange constants: idx, dec, maxlev
 
 
-# ---- state: {"S": float|None, "entry": float|None, "cfg": {band, lev, step}} ----
+# ---- state: {"S": float|None, "entry": float|None, "cfg": {lev, step, shape, window}} ----
 def load():
     try:
         with open(STATE) as h:
@@ -96,9 +102,17 @@ def set_leverage(lev):
 
 
 # ---- strategy ----
-def ramp(r, band):
-    """0 at r <= -band/2, 1 at r >= +band/2, linear between."""
-    return min(1.0, max(0.0, (r + band / 2) / band))
+def whipsaw(z, shape):
+    """Fraction of the ideal position to hold: piecewise through KNOTS, constant outside +-3 sigma."""
+    if z <= KNOTS[0][0]:
+        return KNOTS[0][1]
+    for (z0, f0), (z1, f1) in zip(KNOTS, KNOTS[1:]):
+        if z <= z1:
+            t = (z - z0) / (z1 - z0)
+            if shape == "smooth":
+                t = (1 - math.cos(math.pi * t)) / 2
+            return f0 + (f1 - f0) * t
+    return KNOTS[-1][1]
 
 
 def update_ideal(st, price, equity, lev):
@@ -117,20 +131,29 @@ def update_ideal(st, price, equity, lev):
 def tick(st, me):
     cfg = st["cfg"]
     price, have, equity = snapshot(me)
+    now = time.time()
+    HIST.append((now, price))
+    while HIST[0][0] < now - cfg["window"]:
+        HIST.popleft()
     update_ideal(st, price, equity, min(cfg["lev"], X["maxlev"]))
     S, entry = st["S"], st["entry"]
-    r = price / entry - 1
-    want = round(S * ramp(r, cfg["band"]), X["dec"])
+    ps = [p for _, p in HIST]
+    mean = sum(ps) / len(ps)
+    sigma = max(math.sqrt(sum((p - mean) ** 2 for p in ps) / len(ps)), SIGMA_FLOOR * price)
+    z = (price - entry) / sigma
+    frac = whipsaw(z, cfg["shape"])
+    ready = now - HIST[0][0] >= WARMUP
+    want = round(S * frac, X["dec"]) if ready else have      # warming up: hold what we have
     gap = round(want - have, X["dec"])
     usd = abs(gap) * price
     closing = want == 0 and have != 0                  # a full close may be under the minimum
-    log.debug("mid %.1f equity %.4f S %.6f entry %.1f r %+.4f%% want %.6f have %.6f", price, equity, S, entry, r * 100, want, have)
+    log.debug("mid %.1f equity %.4f S %.6f entry %.1f sigma %.1f z %+.2f f %.2f want %.6f have %.6f", price, equity, S, entry, sigma, z, frac, want, have)
     if gap and (usd >= MIN_ORDER or (closing and abs(have) * price < MIN_ORDER)):
         order(price, abs(gap), gap > 0, have * gap < 0 and abs(gap) <= abs(have))
     store(st)
     with LOCK:
         VIEW.update(ts=time.time(), price=price, entry=entry, equity=equity, ideal=S, hedge=have, want=want,
-                    ramp=ramp(r, cfg["band"]), r=r, leverage=abs(have) * price / equity if equity > 0 else 0.0,
+                    frac=frac, z=z, sigma=sigma, ready=ready, leverage=abs(have) * price / equity if equity > 0 else 0.0,
                     ideal_lev=S * price / equity if equity > 0 else 0.0, cfg=dict(cfg), maxlev=X["maxlev"], error=None)
 
 
@@ -156,7 +179,8 @@ label{display:block;margin:.6rem 0 .2rem}input,button{font:inherit;padding:.4rem
 button{margin-top:.8rem;cursor:pointer}</style>
 <h2>BTC hedge</h2><div class=g id=g></div><p class=m id=u></p>
 <h3>Configuration</h3><form id=f onsubmit="return save(event)">
-<label>Band, full ramp width in % (ramp runs from -band/2 to +band/2)</label><input id=band type=number step=any min=0.01 max=5>
+<label>Curve between the knots</label><select id=shape><option value=linear>linear</option><option value=smooth>sinusoidal</option></select>
+<label>Std window, seconds</label><input id=window type=number step=1 min=60 max=1800>
 <label>Leverage</label><input id=lev type=number step=any min=1>
 <label>Frequency, seconds per update</label><input id=step type=number step=1 min=1 max=60>
 <br><button>Save</button> <span id=s class=m></span></form>
@@ -164,13 +188,13 @@ button{margin-top:.8rem;cursor:pointer}</style>
 let first=true;const $=i=>document.getElementById(i),n=(x,d)=>Number(x).toFixed(d);
 function card(t,v,s){return '<div class=c><span class=m>'+t+'</span><b>'+v+'</b><span class=m>'+(s||'')+'</span></div>'}
 async function poll(){try{const d=await (await fetch('/api/state')).json();if(!d.price){$('u').textContent='waiting for first update';return}
-$('g').innerHTML=card('Price',n(d.price,1))+card('Average entry (ideal)',n(d.entry,1),'move '+n(d.r*100,3)+'%')
+$('g').innerHTML=card('Price',n(d.price,1))+card('Average entry (ideal)',n(d.entry,1),'z '+n(d.z,2)+' - sd '+n(d.sigma,1))
 +card('Margin (equity)','$'+n(d.equity,4))+card('Effective leverage',n(d.leverage,2)+'x','ideal '+n(d.ideal_lev,2)+'x')
 +card('Hedged position',n(d.hedge,5)+' BTC','$'+n(d.hedge*d.price,2)+' - target '+n(d.want,5))
-+card('Ideal position',n(d.ideal,5)+' BTC','$'+n(d.ideal*d.price,2)+' - hedged '+n(d.ramp*100,1)+'%');
-$('u').textContent='updated '+new Date(d.ts*1000).toLocaleTimeString()+(d.error?' - ERROR: '+d.error:'');
-if(first){$('band').value=n(d.cfg.band*100,4);$('lev').value=d.cfg.lev;$('step').value=d.cfg.step;first=false}}catch(e){$('u').textContent='connection lost'}}
-async function save(e){e.preventDefault();const r=await fetch('/api/config',{method:'POST',body:JSON.stringify({band:$('band').value/100,lev:+$('lev').value,step:+$('step').value})});
++card('Ideal position',n(d.ideal,5)+' BTC','$'+n(d.ideal*d.price,2)+' - hedged '+n(d.frac*100,1)+'%');
+$('u').textContent='updated '+new Date(d.ts*1000).toLocaleTimeString()+(d.ready?'':' - warming up, not trading yet')+(d.error?' - ERROR: '+d.error:'');
+if(first){$('shape').value=d.cfg.shape;$('window').value=d.cfg.window;$('lev').value=d.cfg.lev;$('step').value=d.cfg.step;first=false}}catch(e){$('u').textContent='connection lost'}}
+async function save(e){e.preventDefault();const r=await fetch('/api/config',{method:'POST',body:JSON.stringify({shape:$('shape').value,window:+$('window').value,lev:+$('lev').value,step:+$('step').value})});
 $('s').textContent=r.ok?'saved':(await r.text());return false}
 poll();setInterval(poll,5000);
 </script>"""
@@ -214,14 +238,15 @@ class Web(BaseHTTPRequestHandler):
             return
         try:
             d = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-            band, lev, step = float(d["band"]), float(d["lev"]), int(d["step"])
-            assert 0.0001 <= band <= 0.05, "band must be 0.01% .. 5%"
+            shape, window, lev, step = d["shape"], int(d["window"]), float(d["lev"]), int(d["step"])
+            assert shape in ("linear", "smooth"), "curve must be linear or smooth"
+            assert 60 <= window <= 1800, "window must be 60 .. 1800 s"
             assert 1 <= lev <= X["maxlev"], "leverage must be 1 .. %g" % X["maxlev"]
             assert 1 <= step <= 60, "frequency must be 1 .. 60 s"
         except (AssertionError, KeyError, ValueError, TypeError) as e:
             return self.reply(400, "rejected: %s" % e, "text/plain")
         with LOCK:
-            PENDING.update(band=band, lev=lev, step=step)
+            PENDING.update(shape=shape, window=window, lev=lev, step=step)
         log.info("config change requested: %s", json.dumps(PENDING))
         self.reply(200, "ok", "text/plain")
 
