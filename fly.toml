@@ -21,7 +21,7 @@ primary_region = 'gru'
   processes = ['app']
 
 [[mounts]]
-  source = 'mount'
+  source = 'hedge'
   destination = '/data'
 
 [[vm]]
