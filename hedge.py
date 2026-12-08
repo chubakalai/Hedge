@@ -1,32 +1,36 @@
 """Hedge - BTC and xyz:MSTR on Hyperliquid, one file, stdlib only (signing and transfers come from ht.py and sp.py).
 Usage: python Hedge.py test      place a ~$11 order on each market and close it again, exit 0 only if all worked
-       python Hedge.py           run: every 5 s update the hedge
+       python Hedge.py           run: every 5 s update the hedge, top up at 00:00 UTC
+       python Hedge.py --now     same, but also top up right away instead of waiting for midnight
 Keys: HL_KEY = funded account or an approved API wallet (orders); HL_MAIN_KEY = the funded account itself (transfers).
 
 Strategy
-  Every day at 00:00 UTC (and only then; skipped if spot holds less than TOPUP): move TOPUP usd from spot to perp,
-  then add a tranche. A tranche is LEV x TOPUP / len(MARKETS)
+  Every day at 00:00 UTC (and only then; skipped if spot holds less than TOPUP): move TOPUP / len(MARKETS) usd from spot
+  to each market's own collateral (main perp for BTC, the xyz dex for xyz:MSTR), then add a tranche. A tranche is LEV x TOPUP / len(MARKETS)
   usd of notional per market (each market locks TOPUP / len(MARKETS) of margin at LEV), with the mid price at that moment recorded as its entry. The entry is stored here, never read from the
   exchange, because closing and reopening a position moves the exchange's entry price.
   Each tranche is a long that follows a ramp on price / entry - 1: at or below -BAND it is fully closed, at or above
   +BAND it is fully open, linear in between. The ideal position is the sum of all tranches; each tick the account is
-  traded to it.
+  traded to it. Whatever you already held when the state file was created is left alone (state['base']).
 Both markets split the margin equally, so the account is 20x in total: $2.5 each at 20x = $50 notional each.
 RISK: xyz:MSTR is thinly traded and volatile, 20x aggregate leverage can be liquidated by a small move."""
 import json, logging, math, os, sys, time
-from ht import address, post, send, secret, statuses, wire
-from sp import available, transfer
+from ht import address, keccak, post, send, secret, sign_hash, statuses, wire
+from sp import CHAIN, available, transfer
 
 MARKETS = ["BTC", "xyz:MSTR"]          # coin names as the exchange spells them; "dex:COIN" = builder-deployed perp
 TOPUP = 5.0                            # usd moved from spot to perp every midnight
 LEV = 20.0                             # per market: margin is TOPUP / len(MARKETS), notional = LEV x that
-BAND = 0.001                           # 0.1%: ramp runs from -BAND (closed) to +BAND (fully open)
+BAND = 0.005                           # 0.1%: ramp runs from -BAND (closed) to +BAND (fully open)
 STEP = 5                               # seconds between updates
-SLIP = 0.02                            # IOC limit 2% through mid
+SLIP = 0.01                           # IOC limit 2% through mid
 MIN_ORDER = 10.0                       # usd, exchange minimum (reduce-only closes are exempt)
 WINDOW = 60                            # seconds after 00:00 UTC in which the top-up may happen (retried every tick)
 DIR = os.environ.get("DATA_DIR", os.path.expanduser("~/myloc")).rstrip("/")
 STATE = os.path.join(DIR, "hedge.json")
+USDC = "USDC:0x6d1e7cde53ba9467b783cb7c530ce054"      # mainnet USDC token id
+SEND = b"HyperliquidTransaction:SendAsset(string hyperliquidChain,string destination,string sourceDex,string destinationDex,string token,string amount,string fromSubAccount,uint64 nonce)"
+FORCE = [False]                        # --now: top up at the first opportunity instead of waiting for midnight
 log = logging.getLogger("hedge")
 MAXLEV, LEVS = {}, {}                  # exchange leverage limit and the leverage actually used, by coin
 
@@ -106,41 +110,75 @@ def ideal(coin, price, st):
     return sum(t["units"][coin] * ramp(price / t["entry"][coin] - 1) for t in st["tranches"])
 
 
+def send_asset(amount, dex, main):
+    """Spot -> a builder dex's collateral, for the account itself. User-signed like sp.py's transfer."""
+    nonce = int(time.time() * 1000)
+    me = address(main)
+    action = {"type": "sendAsset", "hyperliquidChain": "Mainnet", "signatureChainId": hex(CHAIN), "destination": me,
+              "sourceDex": "spot", "destinationDex": dex, "token": USDC, "amount": amount, "fromSubAccount": "",
+              "nonce": nonce}
+    word = lambda n: int(n).to_bytes(32, "big")
+    domain = keccak(keccak(b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)")
+                    + keccak(b"HyperliquidSignTransaction") + keccak(b"1") + word(CHAIN) + word(0))
+    fields = ("hyperliquidChain", "destination", "sourceDex", "destinationDex", "token", "amount", "fromSubAccount")
+    body = keccak(keccak(SEND) + b"".join(keccak(action[k].encode()) for k in fields) + word(nonce))
+    r, s, v = sign_hash(keccak(b"\x19\x01" + domain + body), main)
+    return post("/exchange", {"action": action, "nonce": nonce, "signature": {"r": hex(r), "s": hex(s), "v": v}})
+
+
 def midnight(st, mk, mids, main, me):
-    """Only in the first WINDOW seconds after 00:00 UTC: if spot holds at least TOPUP, move it to perp and record a
-    tranche at the current mids. Less in spot: skip the day. Started or recovered later: wait for the next midnight."""
+    """First WINDOW seconds after 00:00 UTC (or at once with --now): if spot holds at least TOPUP, give every market
+    TOPUP / len(mk) of margin from spot, to its own dex, then record a tranche at the current mids. Less in spot: skip.
+    Started or recovered at any other time: wait for the next midnight. A half-finished top-up is completed first."""
     now = time.time()
     today = int(now // 86400)
-    if st["day"] == today:
-        return
-    if now % 86400 > WINDOW:                                      # not midnight: no top-up today
-        st["day"] = today
+    if not st.get("todo"):
+        if not FORCE[0]:
+            if st["day"] == today:
+                return
+            if now % 86400 > WINDOW:                              # not midnight: no top-up today
+                st["day"] = today
+                store(st)
+                log.info("outside the midnight window, no top-up today")
+                return
+        free = available(address(main))
+        if free < TOPUP:
+            FORCE[0] = False
+            st["day"] = today
+            store(st)
+            log.warning("spot has %.2f usd, less than %.2f: no top-up, no tranche", free, TOPUP)
+            return
+        todo = {}
+        for coin, m in mk.items():                                # "" = main perp, "xyz" = that builder dex
+            todo[m[2]] = todo.get(m[2], 0) + TOPUP / len(mk)
+        st["todo"] = todo
         store(st)
-        log.info("outside the midnight window, no top-up today")
-        return
-    free = available(address(main))
-    if free < TOPUP:
-        st["day"] = today
+    for dex, amt in list(st["todo"].items()):
+        res = send_asset(wire(amt), dex, main) if dex else transfer(wire(amt), main)
+        if res.get("status") != "ok":                             # retried next tick; the rest waits
+            log.error("transfer of %.2f usd to %s failed: %s", amt, dex or "perp", json.dumps(res))
+            return
+        del st["todo"][dex]
         store(st)
-        log.warning("spot has %.2f usd, less than %.2f: no top-up, no tranche today", free, TOPUP)
-        return
-    res = transfer(wire(TOPUP), main)
-    if res.get("status") != "ok":                                 # retried next tick while the window lasts
-        log.error("top-up failed: %s", json.dumps(res))
-        return
+        log.info("moved %.2f usd from spot to %s", amt, dex or "perp")
     st["tranches"].append({"day": today, "entry": dict(mids),
                            "units": {c: LEVS[c] * TOPUP / len(mk) / mids[c] for c in mk}})
     st["day"] = today
+    FORCE[0] = False
     store(st)
-    log.info("midnight: moved %.2f usd, tranche %d entries %s", TOPUP, len(st["tranches"]), json.dumps(mids))
+    log.info("tranche %d entries %s", len(st["tranches"]), json.dumps(mids))
 
 
 def tick(st, mk, main, me):
     mids, pos = snapshot(mk, me)
+    if "base" not in st:                                          # what was held before this strategy's tranches
+        st["base"] = {c: pos.get(c, 0.0) - ideal(c, mids[c], st) for c in mk}
+        store(st)
+        log.info("existing positions left alone: %s", json.dumps(st["base"]))
     midnight(st, mk, mids, main, me)
     for coin, (idx, dec, _) in mk.items():
         have = pos.get(coin, 0.0)
-        want = ideal(coin, mids[coin], st)
+        want = st["base"][coin] + ideal(coin, mids[coin], st)
         gap = round(want - have, dec)
         usd = abs(gap) * mids[coin]
         closing = want == 0 and have != 0                       # a full close may be under the minimum
@@ -196,6 +234,7 @@ def run():
                 break
         else:
             log.error("%s leverage not set: %s", coin, json.dumps(res))
+    FORCE[0] = "--now" in sys.argv
     st, fails = load(), 0
     while True:
         try:
