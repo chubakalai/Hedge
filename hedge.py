@@ -14,14 +14,33 @@ Model
   The exchange position (the hedge) is S x f(z), a whipsaw on z = (price - entry) / sigma, sigma = std of the price
   over the last WINDOW seconds (default 5 min). Knots (z, f): (-3,0) (-1,1) (0,0.5) (+1,0) (+3,1), constant beyond
   +-3, linear or cosine-smoothed in between. Few trades inside the range, so little spread and slippage paid.
-  No trading until WARMUP seconds of price history exist."""
+  No trading until WARMUP seconds of price history exist.
+
+Orders (maker first)
+  A hedge change is worked as a post-only limit order on the favourable side of the mid (buy below, sell above), at
+  offset d. d is the distance price has reached within FILL_WAIT (2 min) in FILL_PROB of the recent 2-minute windows
+  (empirical quantile of the last hour of prices; before 20 min of history exist: Gaussian touch probability
+  P = 2 x Phi(-d / (sigma x sqrt(T))) solved for d). d is never below MIN_OFFSET (maker fee plus a margin), so a fill is
+  better than the mid by more than the fee. An order is replaced when the needed size changes by more than REPRICE_TOL.
+  If the need is still open after FILL_WAIT seconds, the order is cancelled and the remainder is taken with an IOC order.
+  Touch is not fill (queue position), and a maker fill can be adverse selection: the offset is an estimate, not a promise."""
 import base64, hmac, json, logging, math, os, sys, threading, time
 from collections import deque
+from statistics import NormalDist
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ht import address, post, send, secret, statuses, wire
 
 COIN = "BTC"
-DEFAULTS = {"lev": 10.0, "step": 5, "shape": "linear", "window": 300}   # leverage, seconds per tick, linear|smooth, sigma window s
+DEFAULTS = {"lev": 10.0, "step": 5, "shape": "linear", "window": 300, "fill_prob": 0.7}   # leverage, seconds per tick, linear|smooth, sigma window s
+FILL_WAIT = 120                                      # seconds a maker order may work before crossing the spread
+MAKER_FEE = 0.00015                                  # 0.015%: base maker fee, check your tier
+MIN_OFFSET = MAKER_FEE + 0.00005                     # never rest closer to the mid than fee + 0.005%
+MAX_OFFSET = 0.003                                   # nor further than 0.3%
+REPRICE_TOL = 0.25                                   # keep a resting order while its size is within 25% of the need
+EMP_MIN = 1200                                       # seconds of history before the empirical quantile is used
+LONG_SPAN = 3600                                     # seconds of price history kept for the offset
+LONG = deque()                                       # (time, price)
+WORK = {"side": None, "since": None, "off": None}    # current need: side, when it began, last offset
 KNOTS = [(-3, 0.0), (-1, 1.0), (0, 0.5), (1, 0.0), (3, 1.0)]   # (z, fraction of the ideal position hedged)
 SIGMA_FLOOR = 0.0002                                 # sigma is at least 0.02% of price, so a dead-flat market cannot flip the hedge
 WARMUP = 60                                          # seconds of history needed before any trading
@@ -101,6 +120,90 @@ def set_leverage(lev):
     return False
 
 
+def maker(px, size, buy, reduce_only):
+    """One post-only limit order. Returns its oid when it rests, else None (it would have crossed, or was refused)."""
+    pxs = wire(float("%.5g" % px))
+    o = {"a": X["idx"], "b": buy, "p": pxs, "s": wire(size), "r": reduce_only, "t": {"limit": {"tif": "Alo"}}}
+    log.info("maker %s %s size %s limit %s reduce-only %s", COIN, "BUY" if buy else "SELL", o["s"], pxs, reduce_only)
+    res = send({"type": "order", "orders": [o], "grouping": "na"}, KEY)
+    for s in statuses(res) or [{"error": json.dumps(res)}]:
+        if "resting" in s:
+            log.info("RESTING oid %s", s["resting"]["oid"])
+            return s["resting"]["oid"]
+        if "filled" in s:
+            log.info("FILLED size %s avg %s", s["filled"].get("totalSz"), s["filled"].get("avgPx"))
+        else:
+            log.warning("maker order not placed: %s", json.dumps(s))
+    return None
+
+
+def cancel(orders):
+    """Cancel these orders. False if any failed (usually: it filled meanwhile), then the caller waits for the next tick."""
+    res = send({"type": "cancel", "cancels": [{"a": X["idx"], "o": o["oid"]} for o in orders]}, KEY)
+    sts = statuses(res)
+    good = bool(sts) and all(s == "success" for s in sts)
+    if not good:
+        log.info("cancel not confirmed (%s): re-evaluating next tick", json.dumps(res))
+    return good
+
+
+def offset(buy, cfg):
+    """Distance below (buy) or above (sell) the mid, as a fraction of price, at which a resting order has been reached
+    within FILL_WAIT in cfg['fill_prob'] of recent windows. None until enough history exists."""
+    pts, p = list(LONG), cfg["fill_prob"]
+    if len(pts) < 10:
+        return None
+    d = None
+    if pts[-1][0] - pts[0][0] >= EMP_MIN:
+        exc = []
+        for i, (t0, p0) in enumerate(pts):
+            if t0 + FILL_WAIT > pts[-1][0]:
+                break
+            lo = hi = p0
+            for t, q in pts[i:]:
+                if t > t0 + FILL_WAIT:
+                    break
+                lo, hi = min(lo, q), max(hi, q)
+            exc.append((p0 - lo) / p0 if buy else (hi - p0) / p0)
+        if len(exc) >= 100:
+            exc.sort()
+            d = exc[min(len(exc) - 1, int((1 - p) * len(exc)))]      # exceeded in a fraction p of the windows
+    if d is None:                                                      # Gaussian: P(touch) = 2 Phi(-d / sigma_T)
+        r2 = [((b / a - 1) ** 2) / max(tb - ta, 1e-9) for (ta, a), (tb, b) in zip(pts, pts[1:])]
+        sigma_t = math.sqrt(sum(r2) / len(r2) * FILL_WAIT)
+        d = -sigma_t * NormalDist().inv_cdf(p / 2)
+    return max(MIN_OFFSET, min(MAX_OFFSET, d))
+
+
+def work(me, price, have, want, cfg, now):
+    """Move the exchange position from have to want: resting post-only order, replaced when stale, taker after FILL_WAIT."""
+    gap = round(want - have, X["dec"])
+    closing = want == 0 and have != 0                  # a full close may be under the minimum
+    need = bool(gap) and (abs(gap) * price >= MIN_ORDER or (closing and abs(have) * price < MIN_ORDER))
+    orders = [o for o in post("/info", {"type": "openOrders", "user": me}) if o["coin"] == COIN]
+    buy = gap > 0
+    if need and len(orders) == 1 and WORK["since"] is not None and now - WORK["since"] < FILL_WAIT:
+        o = orders[0]
+        if (o["side"] == "B") == buy and abs(float(o["sz"]) - abs(gap)) <= REPRICE_TOL * abs(gap):
+            return                                     # still a good resting order: leave it in the queue
+    if orders and not cancel(orders):
+        return
+    if not need:
+        WORK.update(side=None, since=None)
+        return
+    if WORK["side"] != buy or WORK["since"] is None:
+        WORK.update(side=buy, since=now)
+    reduce_only = have * gap < 0 and abs(gap) <= abs(have)
+    if now - WORK["since"] >= FILL_WAIT:
+        log.info("not filled after %d s, crossing the spread", FILL_WAIT)
+        order(price, abs(gap), buy, reduce_only)
+        return
+    d = offset(buy, cfg)
+    if d is not None:
+        WORK["off"] = d
+        maker(price * (1 - d if buy else 1 + d), abs(gap), buy, reduce_only)
+
+
 # ---- strategy ----
 def whipsaw(z, shape):
     """Fraction of the ideal position to hold: piecewise through KNOTS, constant outside +-3 sigma."""
@@ -133,6 +236,9 @@ def tick(st, me):
     price, have, equity = snapshot(me)
     now = time.time()
     HIST.append((now, price))
+    LONG.append((now, price))
+    while LONG[0][0] < now - LONG_SPAN:
+        LONG.popleft()
     while HIST[0][0] < now - cfg["window"]:
         HIST.popleft()
     update_ideal(st, price, equity, min(cfg["lev"], X["maxlev"]))
@@ -144,16 +250,12 @@ def tick(st, me):
     frac = whipsaw(z, cfg["shape"])
     ready = now - HIST[0][0] >= WARMUP
     want = round(S * frac, X["dec"]) if ready else have      # warming up: hold what we have
-    gap = round(want - have, X["dec"])
-    usd = abs(gap) * price
-    closing = want == 0 and have != 0                  # a full close may be under the minimum
     log.debug("mid %.1f equity %.4f S %.6f entry %.1f sigma %.1f z %+.2f f %.2f want %.6f have %.6f", price, equity, S, entry, sigma, z, frac, want, have)
-    if gap and (usd >= MIN_ORDER or (closing and abs(have) * price < MIN_ORDER)):
-        order(price, abs(gap), gap > 0, have * gap < 0 and abs(gap) <= abs(have))
+    work(me, price, have, want, cfg, now)
     store(st)
     with LOCK:
         VIEW.update(ts=time.time(), price=price, entry=entry, equity=equity, ideal=S, hedge=have, want=want,
-                    frac=frac, z=z, sigma=sigma, ready=ready, leverage=abs(have) * price / equity if equity > 0 else 0.0,
+                    frac=frac, z=z, offset=WORK["off"], work_side=WORK["side"], work_age=None if WORK["since"] is None else now - WORK["since"], sigma=sigma, ready=ready, leverage=abs(have) * price / equity if equity > 0 else 0.0,
                     ideal_lev=S * price / equity if equity > 0 else 0.0, cfg=dict(cfg), maxlev=X["maxlev"], error=None)
 
 
@@ -164,8 +266,12 @@ def test(me):
     time.sleep(2)
     price, held, _ = snapshot(me)
     sell_ok = held == 0 or ok(order(price, abs(held), held < 0, True))
-    log.info("test: open %s close %s", buy_ok, sell_ok)
-    return buy_ok and sell_ok
+    price, _, _ = snapshot(me)
+    size = math.ceil(11.0 / (price * 0.95) * 10 ** X["dec"]) / 10 ** X["dec"]
+    oid = maker(price * 0.95, size, True, False)       # far below the market: must rest, then cancel
+    rest_ok = oid is not None and cancel([{"oid": oid}])
+    log.info("test: open %s close %s maker rest+cancel %s", buy_ok, sell_ok, rest_ok)
+    return buy_ok and sell_ok and rest_ok
 
 
 # ---- web ----
@@ -181,6 +287,7 @@ button{margin-top:.8rem;cursor:pointer}</style>
 <h3>Configuration</h3><form id=f onsubmit="return save(event)">
 <label>Curve between the knots</label><select id=shape><option value=linear>linear</option><option value=smooth>sinusoidal</option></select>
 <label>Std window, seconds</label><input id=window type=number step=1 min=60 max=1800>
+<label>Fill probability within 2 min, % (higher = rests closer to the mid, fills sooner, saves less)</label><input id=fp type=number step=any min=30 max=95>
 <label>Leverage</label><input id=lev type=number step=any min=1>
 <label>Frequency, seconds per update</label><input id=step type=number step=1 min=1 max=60>
 <br><button>Save</button> <span id=s class=m></span></form>
@@ -190,11 +297,11 @@ function card(t,v,s){return '<div class=c><span class=m>'+t+'</span><b>'+v+'</b>
 async function poll(){try{const d=await (await fetch('/api/state')).json();if(!d.price){$('u').textContent='waiting for first update';return}
 $('g').innerHTML=card('Price',n(d.price,1))+card('Average entry (ideal)',n(d.entry,1),'z '+n(d.z,2)+' - sd '+n(d.sigma,1))
 +card('Margin (equity)','$'+n(d.equity,4))+card('Effective leverage',n(d.leverage,2)+'x','ideal '+n(d.ideal_lev,2)+'x')
-+card('Hedged position',n(d.hedge,5)+' BTC','$'+n(d.hedge*d.price,2)+' - target '+n(d.want,5))
++card('Working order',d.work_side===null?'none':(d.work_side?'buy':'sell')+' '+n(d.work_age||0,0)+'s','offset '+(d.offset==null?'-':n(d.offset*100,3)+'%'))+card('Hedged position',n(d.hedge,5)+' BTC','$'+n(d.hedge*d.price,2)+' - target '+n(d.want,5))
 +card('Ideal position',n(d.ideal,5)+' BTC','$'+n(d.ideal*d.price,2)+' - hedged '+n(d.frac*100,1)+'%');
 $('u').textContent='updated '+new Date(d.ts*1000).toLocaleTimeString()+(d.ready?'':' - warming up, not trading yet')+(d.error?' - ERROR: '+d.error:'');
-if(first){$('shape').value=d.cfg.shape;$('window').value=d.cfg.window;$('lev').value=d.cfg.lev;$('step').value=d.cfg.step;first=false}}catch(e){$('u').textContent='connection lost'}}
-async function save(e){e.preventDefault();const r=await fetch('/api/config',{method:'POST',body:JSON.stringify({shape:$('shape').value,window:+$('window').value,lev:+$('lev').value,step:+$('step').value})});
+if(first){$('shape').value=d.cfg.shape;$('window').value=d.cfg.window;$('fp').value=n(d.cfg.fill_prob*100,0);$('lev').value=d.cfg.lev;$('step').value=d.cfg.step;first=false}}catch(e){$('u').textContent='connection lost'}}
+async function save(e){e.preventDefault();const r=await fetch('/api/config',{method:'POST',body:JSON.stringify({shape:$('shape').value,window:+$('window').value,fill_prob:$('fp').value/100,lev:+$('lev').value,step:+$('step').value})});
 $('s').textContent=r.ok?'saved':(await r.text());return false}
 poll();setInterval(poll,5000);
 </script>"""
@@ -238,15 +345,16 @@ class Web(BaseHTTPRequestHandler):
             return
         try:
             d = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-            shape, window, lev, step = d["shape"], int(d["window"]), float(d["lev"]), int(d["step"])
+            shape, window, lev, step, fp = d["shape"], int(d["window"]), float(d["lev"]), int(d["step"]), float(d["fill_prob"])
             assert shape in ("linear", "smooth"), "curve must be linear or smooth"
+            assert 0.3 <= fp <= 0.95, "fill probability must be 30 .. 95%"
             assert 60 <= window <= 1800, "window must be 60 .. 1800 s"
             assert 1 <= lev <= X["maxlev"], "leverage must be 1 .. %g" % X["maxlev"]
             assert 1 <= step <= 60, "frequency must be 1 .. 60 s"
         except (AssertionError, KeyError, ValueError, TypeError) as e:
             return self.reply(400, "rejected: %s" % e, "text/plain")
         with LOCK:
-            PENDING.update(shape=shape, window=window, lev=lev, step=step)
+            PENDING.update(shape=shape, window=window, lev=lev, step=step, fill_prob=fp)
         log.info("config change requested: %s", json.dumps(PENDING))
         self.reply(200, "ok", "text/plain")
 
