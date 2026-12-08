@@ -4,7 +4,7 @@
 #
 
 app = 'hedge'
-primary_region = 'gre'
+primary_region = 'gru'
 
 [build]
 
