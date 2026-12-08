@@ -11,7 +11,9 @@ Model
       S* = equity x LEV / price.
   Equity above the ideal: S grows to S*, entry becomes the size-weighted average of the old entry and the price now.
   Equity below the ideal: S shrinks to S*, entry stays.
-  The exchange position (the hedge) is S x f(z), a whipsaw on z = (price - entry) / sigma, sigma = std of the price
+  Mode ramp (default): hedge = S x ramp(r), r = price / entry - 1, 0 at r <= -BAND/2, 1 at r >= +BAND/2, linear between;
+  BAND 0 is all or nothing around the entry.
+  Mode whipsaw: the exchange position (the hedge) is S x f(z), a whipsaw on z = (price - entry) / sigma, sigma = std of the price
   over the last WINDOW seconds (default 5 min). Knots (z, f): (-3,0) (-1,1) (0,0.5) (+1,0) (+3,1), constant beyond
   +-3, linear or cosine-smoothed in between. Few trades inside the range, so little spread and slippage paid.
   No trading until WARMUP seconds of price history exist.
@@ -21,7 +23,8 @@ Orders (maker first)
   offset d. d is the distance price has reached within FILL_WAIT (2 min) in FILL_PROB of the recent 2-minute windows
   (empirical quantile of the last hour of prices; before 20 min of history exist: Gaussian touch probability
   P = 2 x Phi(-d / (sigma x sqrt(T))) solved for d). d is never below MIN_OFFSET (maker fee plus a margin), so a fill is
-  better than the mid by more than the fee. An order is replaced when the needed size changes by more than REPRICE_TOL.
+  better than the mid by more than the fee. When the needed order changes (side, or size by more than REPRICE_TOL) the old order is cancelled and a new one placed;
+  price drift alone does not reprice it, that would only throw away its queue position.
   If the need is still open after FILL_WAIT seconds, the order is cancelled and the remainder is taken with an IOC order.
   Touch is not fill (queue position), and a maker fill can be adverse selection: the offset is an estimate, not a promise."""
 import base64, hmac, json, logging, math, os, sys, threading, time
@@ -31,12 +34,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ht import address, post, send, secret, statuses, wire
 
 COIN = "BTC"
-DEFAULTS = {"lev": 10.0, "step": 5, "shape": "linear", "window": 300, "fill_prob": 0.7}   # leverage, seconds per tick, linear|smooth, sigma window s
+DEFAULTS = {"lev": 10.0, "step": 5, "mode": "ramp", "band": 0.002, "shape": "linear", "window": 300, "fill_prob": 0.7}   # leverage, seconds per tick, linear|smooth, sigma window s
 FILL_WAIT = 120                                      # seconds a maker order may work before crossing the spread
 MAKER_FEE = 0.00015                                  # 0.015%: base maker fee, check your tier
 MIN_OFFSET = MAKER_FEE + 0.00005                     # never rest closer to the mid than fee + 0.005%
 MAX_OFFSET = 0.003                                   # nor further than 0.3%
-REPRICE_TOL = 0.25                                   # keep a resting order while its size is within 25% of the need
+REPRICE_TOL = 0.05                                   # a resting order is replaced when the need changes side or size by more than 5% (0 = any change)
 EMP_MIN = 1200                                       # seconds of history before the empirical quantile is used
 LONG_SPAN = 3600                                     # seconds of price history kept for the offset
 LONG = deque()                                       # (time, price)
@@ -205,6 +208,13 @@ def work(me, price, have, want, cfg, now):
 
 
 # ---- strategy ----
+def ramp(r, band):
+    """0 at r <= -band/2, 1 at r >= +band/2, linear between. band 0: all or nothing around the entry (0.5 exactly at it)."""
+    if band <= 0:
+        return 1.0 if r > 0 else 0.0 if r < 0 else 0.5
+    return min(1.0, max(0.0, (r + band / 2) / band))
+
+
 def whipsaw(z, shape):
     """Fraction of the ideal position to hold: piecewise through KNOTS, constant outside +-3 sigma."""
     if z <= KNOTS[0][0]:
@@ -247,7 +257,7 @@ def tick(st, me):
     mean = sum(ps) / len(ps)
     sigma = max(math.sqrt(sum((p - mean) ** 2 for p in ps) / len(ps)), SIGMA_FLOOR * price)
     z = (price - entry) / sigma
-    frac = whipsaw(z, cfg["shape"])
+    frac = ramp(price / entry - 1, cfg["band"]) if cfg["mode"] == "ramp" else whipsaw(z, cfg["shape"])
     ready = now - HIST[0][0] >= WARMUP
     want = round(S * frac, X["dec"]) if ready else have      # warming up: hold what we have
     log.debug("mid %.1f equity %.4f S %.6f entry %.1f sigma %.1f z %+.2f f %.2f want %.6f have %.6f", price, equity, S, entry, sigma, z, frac, want, have)
@@ -285,7 +295,9 @@ label{display:block;margin:.6rem 0 .2rem}input,button{font:inherit;padding:.4rem
 button{margin-top:.8rem;cursor:pointer}</style>
 <h2>BTC hedge</h2><div class=g id=g></div><p class=m id=u></p>
 <h3>Configuration</h3><form id=f onsubmit="return save(event)">
-<label>Curve between the knots</label><select id=shape><option value=linear>linear</option><option value=smooth>sinusoidal</option></select>
+<label>Rule</label><select id=mode><option value=ramp>ramp</option><option value=whipsaw>whipsaw</option></select>
+<label>Ramp band in % of price (0 = all or nothing at the entry)</label><input id=band type=number step=any min=0 max=5>
+<label>Whipsaw curve between the knots</label><select id=shape><option value=linear>linear</option><option value=smooth>sinusoidal</option></select>
 <label>Std window, seconds</label><input id=window type=number step=1 min=60 max=1800>
 <label>Fill probability within 2 min, % (higher = rests closer to the mid, fills sooner, saves less)</label><input id=fp type=number step=any min=30 max=95>
 <label>Leverage</label><input id=lev type=number step=any min=1>
@@ -300,8 +312,8 @@ $('g').innerHTML=card('Price',n(d.price,1))+card('Average entry (ideal)',n(d.ent
 +card('Working order',d.work_side===null?'none':(d.work_side?'buy':'sell')+' '+n(d.work_age||0,0)+'s','offset '+(d.offset==null?'-':n(d.offset*100,3)+'%'))+card('Hedged position',n(d.hedge,5)+' BTC','$'+n(d.hedge*d.price,2)+' - target '+n(d.want,5))
 +card('Ideal position',n(d.ideal,5)+' BTC','$'+n(d.ideal*d.price,2)+' - hedged '+n(d.frac*100,1)+'%');
 $('u').textContent='updated '+new Date(d.ts*1000).toLocaleTimeString()+(d.ready?'':' - warming up, not trading yet')+(d.error?' - ERROR: '+d.error:'');
-if(first){$('shape').value=d.cfg.shape;$('window').value=d.cfg.window;$('fp').value=n(d.cfg.fill_prob*100,0);$('lev').value=d.cfg.lev;$('step').value=d.cfg.step;first=false}}catch(e){$('u').textContent='connection lost'}}
-async function save(e){e.preventDefault();const r=await fetch('/api/config',{method:'POST',body:JSON.stringify({shape:$('shape').value,window:+$('window').value,fill_prob:$('fp').value/100,lev:+$('lev').value,step:+$('step').value})});
+if(first){$('mode').value=d.cfg.mode;$('band').value=n(d.cfg.band*100,4);$('shape').value=d.cfg.shape;$('window').value=d.cfg.window;$('fp').value=n(d.cfg.fill_prob*100,0);$('lev').value=d.cfg.lev;$('step').value=d.cfg.step;first=false}}catch(e){$('u').textContent='connection lost'}}
+async function save(e){e.preventDefault();const r=await fetch('/api/config',{method:'POST',body:JSON.stringify({mode:$('mode').value,band:$('band').value/100,shape:$('shape').value,window:+$('window').value,fill_prob:$('fp').value/100,lev:+$('lev').value,step:+$('step').value})});
 $('s').textContent=r.ok?'saved':(await r.text());return false}
 poll();setInterval(poll,5000);
 </script>"""
@@ -345,8 +357,11 @@ class Web(BaseHTTPRequestHandler):
             return
         try:
             d = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            mode, band = d["mode"], float(d["band"])
             shape, window, lev, step, fp = d["shape"], int(d["window"]), float(d["lev"]), int(d["step"]), float(d["fill_prob"])
             assert shape in ("linear", "smooth"), "curve must be linear or smooth"
+            assert mode in ("ramp", "whipsaw"), "rule must be ramp or whipsaw"
+            assert 0 <= band <= 0.05, "band must be 0 .. 5%"
             assert 0.3 <= fp <= 0.95, "fill probability must be 30 .. 95%"
             assert 60 <= window <= 1800, "window must be 60 .. 1800 s"
             assert 1 <= lev <= X["maxlev"], "leverage must be 1 .. %g" % X["maxlev"]
@@ -354,7 +369,7 @@ class Web(BaseHTTPRequestHandler):
         except (AssertionError, KeyError, ValueError, TypeError) as e:
             return self.reply(400, "rejected: %s" % e, "text/plain")
         with LOCK:
-            PENDING.update(shape=shape, window=window, lev=lev, step=step, fill_prob=fp)
+            PENDING.update(mode=mode, band=band, shape=shape, window=window, lev=lev, step=step, fill_prob=fp)
         log.info("config change requested: %s", json.dumps(PENDING))
         self.reply(200, "ok", "text/plain")
 
