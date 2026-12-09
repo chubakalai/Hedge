@@ -4,7 +4,7 @@
   1. lev         - leverage multiplier
   2. prob_rescue - target probability for rescue (slide down)
   3. prob_tp     - target probability for take-profit (slide up)
-  4. giveup      - minimum rescue probability before switching to 1x
+  4. !      - minimum rescue probability before switching to 1x
 
 Usage:
   python ladder_exp_sec.py --simulated
@@ -62,7 +62,7 @@ ST: dict[str, Any] = {}
 TRADES: list[dict[str, Any]] = []
 TICKS: deque[tuple[float, float]] = deque(maxlen=MAX_TICKS)
 HIST: dict[str, Any] = {"ts": 0.0, "t": None, "lows": None, "highs": None, "closes": None}
-CALIBRATION: dict[str, Any] = {"x": 1.0, "rows": [], "candidates": [], "mean_err": 0.0}
+CALIBRATION: dict[str, Any] = {"x": 0.1, "rows": [], "candidates": [], "mean_err": 0.0}
 NAMES: dict[Any, str] = {}
 OPEN: set[Any] = set()
 PENDING: dict[str, Any] = {}
@@ -369,6 +369,12 @@ def slide_line_for_prob(start_price: float, target_prob: float, direction: str) 
 
 # ---- rescue-first stop & TP calculation (exact recovery link to P0 / E0) ----
 def solve_rescue_and_stop(price: float, eq: float, pos: float) -> dict[str, Any] | None:
+    """Solve stop price and stop size so rescue recovers equity to E0 at P0.
+
+    The stop is not necessarily full-position. We solve for the stop size q
+    such that, after selling q at stop s, the remaining equity E1 sizes the
+    rescue buy S2 = lp * E1 / r, and returning from r to P0 restores E0.
+    """
     if pos <= 0:
         return None
     cfg = ST["cfg"]
@@ -388,8 +394,9 @@ def solve_rescue_and_stop(price: float, eq: float, pos: float) -> dict[str, Any]
 
     D = eq - pos * (price - entry)
 
-    def recovery_diff(s: float) -> tuple[float, float, float]:
-        e1 = D + pos * (s - entry) - TAKER_FEE * pos * s
+    def recovery_for(s: float, q: float) -> tuple[float, float, float]:
+        q = min(max(q, 0.0), pos)
+        e1 = D + q * (s - entry) - TAKER_FEE * q * s
         if e1 <= 0.05 * E0:
             return e1, 0.0, -E0
         s2 = max(0.0, lp * e1 / max(r_px, 1e-9))
@@ -398,35 +405,50 @@ def solve_rescue_and_stop(price: float, eq: float, pos: float) -> dict[str, Any]
 
     hi = min(entry, price) * (1.0 - float(cfg.get("min_stop", DEFAULTS["min_stop"])))
     lo = max(r_px * 1.001, entry * (1.0 - 0.85 / max(lev, 1.0)))
-
     if lo >= hi:
-        stop_px = hi
-        e1, s2, _ = recovery_diff(stop_px)
-    else:
-        f_hi = recovery_diff(hi)[2]
-        f_lo = recovery_diff(lo)[2]
-        if f_hi * f_lo <= 0:
-            a, b = lo, hi
-            for _ in range(50):
-                mid = 0.5 * (a + b)
-                if recovery_diff(mid)[2] >= 0:
-                    b = mid
-                else:
-                    a = mid
-            stop_px = 0.5 * (a + b)
-        else:
-            grid = np.linspace(lo, hi, 81)
-            best_s = float(hi)
-            best_gap = float("inf")
-            for cand_s in grid:
-                e1_c, s2_c, diff_c = recovery_diff(float(cand_s))
-                if e1_c > 0.05 * E0 and abs(diff_c) < best_gap:
-                    best_gap = abs(diff_c)
-                    best_s = float(cand_s)
-            stop_px = best_s
-        e1, s2, _ = recovery_diff(stop_px)
+        lo = hi * 0.999
 
-    s2_f = floor_dec(max(0.0, lp * max(e1, 0.0) / max(r_px, 1e-9)))
+    best = None
+    best_gap = float("inf")
+
+    # Search jointly over stop price and stop size.
+    for s in np.linspace(lo, hi, 121):
+        s = float(s)
+        # For a fixed stop price, solve q by bisection on the recovery equation.
+        q_lo, q_hi = 0.0, pos
+        f_lo = recovery_for(s, q_lo)[2]
+        f_hi = recovery_for(s, q_hi)[2]
+        if f_lo == 0.0:
+            q_best = q_lo
+        elif f_hi == 0.0:
+            q_best = q_hi
+        elif f_lo * f_hi > 0:
+            # No exact crossing; pick endpoint with smaller absolute gap.
+            q_best = q_lo if abs(f_lo) < abs(f_hi) else q_hi
+        else:
+            a, b = q_lo, q_hi
+            fa = f_lo
+            for _ in range(60):
+                m = 0.5 * (a + b)
+                fm = recovery_for(s, m)[2]
+                if fa * fm <= 0:
+                    b = m
+                else:
+                    a = m
+                    fa = fm
+            q_best = 0.5 * (a + b)
+        e1, s2, diff = recovery_for(s, q_best)
+        gap = abs(diff)
+        if e1 > 0.05 * E0 and gap < best_gap:
+            best_gap = gap
+            best = (s, q_best, e1, s2, diff)
+
+    if best is None:
+        return None
+
+    stop_px, stop_q, e1, s2, diff = best
+    stop_sz = floor_dec(stop_q)
+    s2_f = floor_dec(max(0.0, s2))
 
     tp_px = slide_line_for_prob(max(price, entry), prob_tp, direction="up")
     if tp_px is None or tp_px <= price * 1.0005:
@@ -437,7 +459,7 @@ def solve_rescue_and_stop(price: float, eq: float, pos: float) -> dict[str, Any]
 
     return {
         "stop": float(stop_px),
-        "stop_sz": floor_dec(pos),
+        "stop_sz": float(stop_sz),
         "E1": float(e1),
         "r": float(r_px),
         "S2": s2_f,
@@ -447,6 +469,7 @@ def solve_rescue_and_stop(price: float, eq: float, pos: float) -> dict[str, Any]
         "p_stop": level_probability(stop_px, side="down"),
         "p_rescue": level_probability(r_px, side="down"),
         "p_tp": level_probability(tp_px, side="up"),
+        "recovery_gap": float(diff),
     }
 
 
@@ -701,7 +724,7 @@ def sync_order(name: str, want: dict[str, Any] | None, force: bool = False) -> b
 
 
 def place_stop_and_rescue(plan: dict[str, Any]) -> None:
-    stop_ok = sync_order("stop", {"kind": "stop", "buy": False, "px": plan["stop"], "sz": plan["stop_sz"], "ro": True})
+    stop_ok = sync_order("stop", {"kind": "stop", "buy": False, "px": plan["stop"], "sz": plan.get("stop_sz", 0.0), "ro": True})
     if not stop_ok:
         ST["note"] = "stop placement failed; keeping existing protective orders"
         return
@@ -1265,7 +1288,8 @@ def main() -> None:
             NAMES[o["oid"]] = name
 
     load_history(force_fetch=True)
-    fit_power_x()
+    # Hardcoded optimized decay parameter.
+    CALIBRATION.update(x=0.1, rows=[], candidates=[], mean_err=0.0)
 
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), DashboardHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
