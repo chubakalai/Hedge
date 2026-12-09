@@ -381,6 +381,8 @@ def solve_rescue_and_stop(price: float, eq: float, pos: float) -> dict[str, Any]
     P0 = float(ST.get("P0") or entry)
 
     r_px = slide_line_for_prob(min(price, entry), prob_r, direction="down")
+    if r_px is not None:
+        r_px = min(r_px, min(price, entry))
     if r_px is None or r_px <= 0:
         return None
 
@@ -510,9 +512,10 @@ class SimExchange:
         for oid, o in list(d["orders"].items()):
             sz = min(o["sz"], d["pos"]) if o["ro"] else o["sz"]
             if o["kind"] == "limit":
-                touched = (p <= o["px"] * 1.0002) if o["buy"] else (p >= o["px"] * 0.9998)
-                if touched and sz > 0:
-                    fill_px = p if o["buy"] else max(o["px"], p)
+                # Conservative fill model: only fill when the market actually trades through the limit.
+                crossed = (p <= o["px"]) if o["buy"] else (p >= o["px"])
+                if crossed and sz > 0:
+                    fill_px = o["px"]
                     fee = MAKER_FEE * sz * fill_px
                     del d["orders"][oid]
                     if o["buy"]:
@@ -623,7 +626,12 @@ class HLExchange:
 
     def poll(self) -> tuple[list[dict[str, Any]], set[Any]]:
         out: list[dict[str, Any]] = []
-        for f in post("/info", {"type": "userFillsByTime", "user": self.me, "startTime": self.ms}):
+        try:
+            fills = post("/info", {"type": "userFillsByTime", "user": self.me, "startTime": self.ms})
+        except Exception as e:
+            log.warning("fills poll failed: %s", e)
+            fills = []
+        for f in fills:
             tid = str(f.get("tid") or f.get("hash"))
             if f.get("coin") != COIN or tid in self.seen:
                 continue
@@ -640,11 +648,15 @@ class HLExchange:
             })
         if out:
             self.ms = self.st["fill_ms"] = int(max(x["t"] for x in out) * 1000) - 120000
-        opened = {
-            o.get("oid")
-            for o in post("/info", {"type": "frontendOpenOrders", "user": self.me})
-            if o.get("coin") == COIN
-        }
+        try:
+            opened = {
+                o.get("oid")
+                for o in post("/info", {"type": "frontendOpenOrders", "user": self.me})
+                if o.get("coin") == COIN
+            }
+        except Exception as e:
+            log.warning("open orders poll failed: %s", e)
+            opened = set(ST.get("orders", {}).get(k, {}).get("oid") for k in ST.get("orders", {}))
         return sorted(out, key=lambda x: x["t"]), opened
 
 
@@ -666,9 +678,15 @@ def sync_order(name: str, want: dict[str, Any] | None, force: bool = False) -> b
         if cur:
             if EX.cancel(cur["oid"]):
                 ST["orders"].pop(name, None)
+            else:
+                return False
         return True
-    if cur and not force and cur["kind"] == want["kind"] and abs(cur["px"] / max(want["px"], 1e-9) - 1.0) < 1e-6:
-        if abs(cur["sz"] - want["sz"]) <= REPRICE_TOL * max(want["sz"], 1e-9):
+    if cur and not force:
+        same_kind = cur["kind"] == want["kind"]
+        same_side = cur.get("buy") == want.get("buy")
+        px_close = abs(cur["px"] / max(want["px"], 1e-9) - 1.0) < 2e-4
+        sz_close = abs(cur["sz"] - want["sz"]) <= REPRICE_TOL * max(want["sz"], 1e-9)
+        if same_kind and same_side and px_close and sz_close:
             return True
     if cur:
         if not EX.cancel(cur["oid"]):
@@ -685,6 +703,7 @@ def sync_order(name: str, want: dict[str, Any] | None, force: bool = False) -> b
 def place_stop_and_rescue(plan: dict[str, Any]) -> None:
     stop_ok = sync_order("stop", {"kind": "stop", "buy": False, "px": plan["stop"], "sz": plan["stop_sz"], "ro": True})
     if not stop_ok:
+        ST["note"] = "stop placement failed; keeping existing protective orders"
         return
     if plan.get("r") and plan.get("S2", 0.0) > 0 and plan["S2"] * plan["r"] >= MIN_ORDER:
         try:
@@ -751,12 +770,19 @@ def on_fill(f: dict[str, Any], eq: float, pos: float) -> None:
         "taker": f["taker"],
     })
     full = f["oid"] not in OPEN
+    if EX.live and name in ("stop", "tp"):
+        # For reduce-only exits, treat any fill as full enough to move state forward.
+        full = True
     cfg = ST["cfg"]
     lev = min(float(cfg["lev"]), float(X["maxlev"]))
 
     if name == "entry" and full:
         ST["orders"].pop("entry", None)
         ST.update(phase="long", level=0, E0=eq, P0=f["px"], plan=None, note="initial long filled")
+        plan = solve_rescue_and_stop(f["px"], eq, pos)
+        if plan:
+            ST["plan"] = plan
+            place_stop_and_rescue(plan)
 
     elif name == "stop" and full:
         ST["orders"].pop("stop", None)
@@ -782,6 +808,10 @@ def on_fill(f: dict[str, Any], eq: float, pos: float) -> None:
         ST["orders"].pop("rescue", None)
         new_lvl = int(ST.get("level", 0)) + 1
         ST.update(phase="long", level=new_lvl, plan=None, rescue_pending_stop=False, note=f"rescue filled (level {new_lvl})")
+        plan = solve_rescue_and_stop(f["px"], eq, pos)
+        if plan:
+            ST["plan"] = plan
+            place_stop_and_rescue(plan)
 
     elif name == "tp" and full:
         ST["orders"].pop("tp", None)
@@ -789,6 +819,12 @@ def on_fill(f: dict[str, Any], eq: float, pos: float) -> None:
 
 
 def start_ladder_cycle(price: float, eq: float, pos: float) -> None:
+    """Adopt an existing exchange position, or start one fresh entry order.
+
+    If the exchange already holds a position, do not open a new entry order.
+    Just manage the existing exposure. Otherwise place a single entry order
+    sized from available equity/leverage and wait for it to fill.
+    """
     cfg = ST["cfg"]
     lev = min(float(cfg["lev"]), float(X["maxlev"]))
     set_leverage(lev)
@@ -796,11 +832,21 @@ def start_ladder_cycle(price: float, eq: float, pos: float) -> None:
     ST["initialized"] = True
 
     if pos > 0:
-        ST.update(phase="long", level=int(ST.get("level", 0)), E0=float(ST.get("E0") or eq), P0=float(ST.get("P0") or ST.get("avg") or price), plan=None)
+        ST.update(
+            phase="long",
+            level=int(ST.get("level", 0)),
+            E0=float(ST.get("E0") or eq),
+            P0=float(ST.get("P0") or ST.get("avg") or price),
+            plan=None,
+            enter_ctx=None,
+            note="adopted existing exchange position",
+        )
         return
+
     if target_eq * lev < MIN_ORDER:
         ST["note"] = "equity too small for minimum order"
         return
+
     ST.update(
         phase="enter",
         level=0,
@@ -878,17 +924,18 @@ def step_machine(price: float, eq: float, pos: float, now: float) -> None:
         if pos <= 0:
             ST.update(phase="idle", plan=None, note="position closed")
             return
-        if ST.get("plan") is None or cfg.get("recalc_on_ohlc", True):
+        if ST.get("plan") is None:
             new_plan = solve_rescue_and_stop(price, eq, pos)
             if new_plan is not None:
                 ST["plan"] = new_plan
         p = ST.get("plan")
         if p:
-            place_stop_and_rescue(p)
-            if p.get("tp") and p.get("tp_sz", 0.0) * p["tp"] >= MIN_ORDER:
-                sync_order("tp", {"kind": "limit", "buy": False, "px": p["tp"], "sz": p["tp_sz"], "ro": True})
-            else:
-                sync_order("tp", None)
+            # Only ensure protective orders exist. Do not churn them every tick.
+            if "stop" not in ST["orders"]:
+                place_stop_and_rescue(p)
+            if "tp" not in ST["orders"]:
+                if p.get("tp") and p.get("tp_sz", 0.0) * p["tp"] >= MIN_ORDER:
+                    sync_order("tp", {"kind": "limit", "buy": False, "px": p["tp"], "sz": p["tp_sz"], "ro": True})
 
     elif ph == "rescue":
         p = ST.get("plan") or {}
@@ -905,7 +952,8 @@ def step_machine(price: float, eq: float, pos: float, now: float) -> None:
         if r_sz * r_px < MIN_ORDER:
             switch_to_one_x(price, eq, pos, "give up: rescue size below minimum -> 1x")
             return
-        sync_order("rescue", {"kind": "limit", "buy": True, "px": r_px, "sz": r_sz, "ro": False})
+        if "rescue" not in ST["orders"]:
+            sync_order("rescue", {"kind": "limit", "buy": True, "px": r_px, "sz": r_sz, "ro": False})
 
     elif ph == "one_x":
         for k in list(ST["orders"].keys()):
@@ -935,7 +983,10 @@ def tick() -> None:
         ST["pos"], ST["avg"] = pos, avg
 
     for name, o in list(ST["orders"].items()):
-        if o.get("oid") not in OPEN:
+        oid = o.get("oid")
+        if oid is None:
+            continue
+        if oid not in OPEN and (time.time() - float(o.get("t", 0.0)) > 10.0):
             ST["orders"].pop(name, None)
 
     step_machine(price, eq, pos, now)
