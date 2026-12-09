@@ -12,7 +12,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # sp.py is no longer used by hedge.py.
-COPY --chmod=644 hedge.py ht.py ./
+COPY --chmod=644 hedge.py ladder2.py ht.py ./
 
 EXPOSE 8000
 
