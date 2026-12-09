@@ -284,14 +284,14 @@ def fit_power_x() -> dict[str, Any]:
         start_max = n - fwd_bars - 2
 
     # 100 samples per candidate
-    n_samples = min(100, max(10, start_max - start_min + 1))
+    n_samples = min(20, max(10, start_max - start_min + 1))
     test_idx = np.linspace(start_min, start_max, num=n_samples, dtype=int)
     future_mins = np.array([float(np.min(lo_arr[i + 1 : i + 1 + fwd_bars])) for i in test_idx], dtype=float)
     cur_prices = cl_arr[test_idx].astype(float)
     ref_times = t_arr[test_idx].astype(float)
 
     targets = [0.25, 0.50, 0.75, 0.90]
-    candidates_x = [round(0.2 * k, 1) for k in range(11)]  # 0.0, 0.2, ..., 2.0
+    candidates_x = [round(0.1 * k, 1) for k in range(4)]  # 0.0, 0.2, ..., 2.0
 
     best_x = 1.0
     best_err = float("inf")
