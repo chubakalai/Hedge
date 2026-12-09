@@ -4,7 +4,7 @@
   1. lev         - leverage multiplier
   2. prob_rescue - target probability for rescue (slide down)
   3. prob_tp     - target probability for take-profit (slide up)
-  4. !      - minimum rescue probability before switching to 1x
+  4. giveup      - minimum rescue probability before switching to 1x
 
 Usage:
   python ladder_exp_sec.py --simulated
@@ -369,11 +369,17 @@ def slide_line_for_prob(start_price: float, target_prob: float, direction: str) 
 
 # ---- rescue-first stop & TP calculation (exact recovery link to P0 / E0) ----
 def solve_rescue_and_stop(price: float, eq: float, pos: float) -> dict[str, Any] | None:
-    """Solve stop price and stop size so rescue recovers equity to E0 at P0.
+    """Solve stop from exact recovery equations.
 
-    The stop is not necessarily full-position. We solve for the stop size q
-    such that, after selling q at stop s, the remaining equity E1 sizes the
-    rescue buy S2 = lp * E1 / r, and returning from r to P0 restores E0.
+    Given current equity `eq` at current `price`, desired rescue price `r`,
+    initial anchor price `P0`, and initial equity `E0`, find:
+      E_old = equity needed at rescue price r so recovery to P0 restores E0
+      P_old = stop price that leaves exactly E_old after reducing the position
+
+    Uses:
+      Equity = OldEquity * Leverage * Price / OldPrice - OldEquity * (Leverage - 1)
+      OldEquity = Equity / (Price / OldPrice - (Leverage - 1))
+      OldPrice = Leverage * Price / (Equity / OldEquity + (Leverage - 1))
     """
     if pos <= 0:
         return None
@@ -392,86 +398,53 @@ def solve_rescue_and_stop(price: float, eq: float, pos: float) -> dict[str, Any]
     if r_px is None or r_px <= 0:
         return None
 
-    D = eq - pos * (price - entry)
+    # Required equity at rescue price r so that recovery to P0 restores E0.
+    denom = (P0 / r_px) - (lev - 1.0)
+    if denom <= 0:
+        return None
+    E_old = E0 / denom
 
-    def recovery_for(s: float, q: float) -> tuple[float, float, float]:
-        q = min(max(q, 0.0), pos)
-        e1 = D + q * (s - entry) - TAKER_FEE * q * s
-        if e1 <= 0.05 * E0:
-            return e1, 0.0, -E0
-        s2 = max(0.0, lp * e1 / max(r_px, 1e-9))
-        eq_at_p0 = e1 - MAKER_FEE * s2 * r_px + s2 * (P0 - r_px)
-        return e1, s2, eq_at_p0 - E0
-
-    hi = min(entry, price) * (1.0 - float(cfg.get("min_stop", DEFAULTS["min_stop"])))
-    lo = max(r_px * 1.001, entry * (1.0 - 0.85 / max(lev, 1.0)))
-    if lo >= hi:
-        lo = hi * 0.999
-
-    best = None
-    best_gap = float("inf")
-
-    # Search jointly over stop price and stop size.
-    for s in np.linspace(lo, hi, 121):
-        s = float(s)
-        # For a fixed stop price, solve q by bisection on the recovery equation.
-        q_lo, q_hi = 0.0, pos
-        f_lo = recovery_for(s, q_lo)[2]
-        f_hi = recovery_for(s, q_hi)[2]
-        if f_lo == 0.0:
-            q_best = q_lo
-        elif f_hi == 0.0:
-            q_best = q_hi
-        elif f_lo * f_hi > 0:
-            # No exact crossing; pick endpoint with smaller absolute gap.
-            q_best = q_lo if abs(f_lo) < abs(f_hi) else q_hi
-        else:
-            a, b = q_lo, q_hi
-            fa = f_lo
-            for _ in range(60):
-                m = 0.5 * (a + b)
-                fm = recovery_for(s, m)[2]
-                if fa * fm <= 0:
-                    b = m
-                else:
-                    a = m
-                    fa = fm
-            q_best = 0.5 * (a + b)
-        e1, s2, diff = recovery_for(s, q_best)
-        gap = abs(diff)
-        if e1 > 0.05 * E0 and gap < best_gap:
-            best_gap = gap
-            best = (s, q_best, e1, s2, diff)
-
-    if best is None:
+    # Stop price that leaves exactly E_old from current state.
+    ratio = eq / max(E_old, 1e-12)
+    P_old = lev * price / (ratio + (lev - 1.0))
+    if not np.isfinite(P_old) or P_old <= 0:
         return None
 
-    stop_px, stop_q, e1, s2, diff = best
-    stop_sz = floor_dec(stop_q)
-    s2_f = floor_dec(max(0.0, s2))
+    stop_px = min(P_old, price)
+    stop_px = min(stop_px, entry * (1.0 - float(cfg.get("min_stop", DEFAULTS["min_stop"]))))
+
+    # Position reduction q at stop_px that leaves equity E_old.
+    # eq_after = eq - q*(price - stop_px) - taker_fee*q*stop_px
+    denom_q = (price - stop_px) + TAKER_FEE * stop_px
+    if denom_q <= 0:
+        return None
+    q = (eq - E_old) / denom_q
+    q = min(max(q, 0.0), pos)
+
+    # Rescue size from required equity at r.
+    S2 = max(0.0, lp * E_old / max(r_px, 1e-9))
 
     tp_px = slide_line_for_prob(max(price, entry), prob_tp, direction="up")
     if tp_px is None or tp_px <= price * 1.0005:
         tp_px = float(price * 1.01)
 
+    D = eq - pos * (price - entry)
     et = D + pos * (tp_px - entry)
     tp_sz = floor_dec(max(0.0, pos - (et / max(tp_px, 1e-9))))
 
     return {
         "stop": float(stop_px),
-        "stop_sz": float(stop_sz),
-        "E1": float(e1),
+        "stop_sz": floor_dec(q),
+        "E1": float(E_old),
         "r": float(r_px),
-        "S2": s2_f,
+        "S2": floor_dec(S2),
         "tp": float(tp_px),
         "tp_sz": tp_sz,
         "p_last": level_probability(price, side="down"),
         "p_stop": level_probability(stop_px, side="down"),
         "p_rescue": level_probability(r_px, side="down"),
         "p_tp": level_probability(tp_px, side="up"),
-        "recovery_gap": float(diff),
     }
-
 
 # ---- exchanges ----
 def load_exchange_meta() -> None:
