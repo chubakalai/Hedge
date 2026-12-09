@@ -1,13 +1,15 @@
-"""Probability Ladder Bot built around ladder2.py OHLC models.
+"""Probability Ladder Bot using power-law decay w(h) = 1 / h**x and line-sliding lookup.
+
+4 core parameters:
+  1. lev         - leverage multiplier
+  2. prob_rescue - target probability for rescue (slide down)
+  3. prob_tp     - target probability for take-profit (slide up)
+  4. giveup      - minimum rescue probability before switching to 1x
 
 Usage:
-  python ladder_v2.py --simulated
-  python ladder_v2.py --hyperliquid --test
-  python ladder_v2.py --hyperliquid [--adopt]
-
-Env:
-  HL_KEY (live only), WEB_PASS (default 'changeme' if unset),
-  DATA_DIR (default ./data), HTTP_PORT (default 8000)
+  python ladder_exp_sec.py --simulated
+  python ladder_exp_sec.py --hyperliquid --test
+  python ladder_exp_sec.py --hyperliquid
 """
 from __future__ import annotations
 
@@ -22,43 +24,21 @@ import threading
 import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from statistics import NormalDist
 from typing import Any
 
 import numpy as np
 
 from ht import address, post, secret, send, statuses, wire
-from ladder2 import (
-    Bars,
-    Emp,
-    HEADROOM,
-    MAKER_FEE,
-    MODELS,
-    TAKER_FEE,
-    build_ladder,
-    csv_path,
-    excursions,
-    ewma_var,
-    fetch_binance,
-    fetch_yahoo,
-    to_bars,
-)
+from ladder2 import Bars, HEADROOM, MAKER_FEE, TAKER_FEE, csv_path, fetch_binance, fetch_yahoo
 
 COIN = "BTC"
-ND = NormalDist()
 
 DEFAULTS: dict[str, Any] = {
     "lev": 10.0,
-    "prob": 0.70,
-    "horizon": "6h",
-    "lookback": "14d",
-    "decay_halflife": "3d",
-    "vol_halflife": "11d",
-    "model": "emp-exp",
-    "giveup": 0.15,
-    "min_stop": 0.005,
-    "tp_gain": 1.0,
-    "tp_margin": 0.002,
+    "prob_rescue": 0.90,
+    "prob_tp": 0.80,
+    "giveup": 0.50,
+    "min_stop": 0.0005,
     "step": 5,
     "auto_start": True,
     "recalc_on_ohlc": True,
@@ -74,14 +54,15 @@ MAX_TICKS = 10000
 DIR = os.environ.get("DATA_DIR", "data").rstrip("/")
 PORT = int(os.environ.get("HTTP_PORT", "8000"))
 
-log = logging.getLogger("ladder2_bot")
+log = logging.getLogger("ladder_power")
 LOCK = threading.Lock()
 
 X: dict[str, Any] = {"idx": 0, "dec": 4, "maxlev": 40.0}
 ST: dict[str, Any] = {}
 TRADES: list[dict[str, Any]] = []
 TICKS: deque[tuple[float, float]] = deque(maxlen=MAX_TICKS)
-OHLC_CACHE: dict[str, Any] = {"ts": 0.0, "bars": None, "sec": 3600.0, "dn": None, "up": None, "v": None}
+HIST: dict[str, Any] = {"ts": 0.0, "t": None, "lows": None, "highs": None, "closes": None}
+CALIBRATION: dict[str, Any] = {"x": 1.0, "rows": [], "candidates": [], "mean_err": 0.0}
 NAMES: dict[Any, str] = {}
 OPEN: set[Any] = set()
 PENDING: dict[str, Any] = {}
@@ -108,10 +89,9 @@ def fresh_state(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "P0": None,
         "level": 0,
         "plan": None,
-        "projected_ladder": [],
         "rescue_pending_stop": False,
-        "orders": {},           # name -> {oid, kind, buy, px, sz, ro, t}
-        "enter_ctx": None,      # {lev, target_eq, then}
+        "orders": {},
+        "enter_ctx": None,
         "pos": 0.0,
         "avg": 0.0,
         "realised": 0.0,
@@ -186,234 +166,285 @@ def append_trade(row: dict[str, Any]) -> None:
         h.write(json.dumps(row) + "\n")
 
 
-# ---- OHLC fetching & empirical probability engine (ladder2.py) ----
-def find_or_fetch_ohlc(force_fetch: bool = False) -> Bars | None:
-    """Locate existing Binance/Yahoo OHLC CSV or fetch fresh data."""
-    binance_csv = csv_path("binance", COIN + "USDT", "1h")
-    yahoo_csv = csv_path("yahoo", COIN + "-USD", "1d")
+# ---- Power-law decay: w(h) = 1 / h**x, with h >= 1.0 (0h and last candle = 1.0) ----
+def power_decay_weights(ages_sec: np.ndarray, exp_x: float) -> np.ndarray:
+    """w(h) = 1 / h**x where h = max(1.0, ages_sec / 3600.0). At h <= 1h, w = 1.0."""
+    h = np.maximum(1.0, np.asarray(ages_sec, dtype=float) / 3600.0)
+    if exp_x <= 0.0:
+        return np.ones_like(h)
+    return 1.0 / (h ** float(exp_x))
+
+
+def load_history(force_fetch: bool = False) -> dict[str, Any]:
+    now = time.time()
+    if not force_fetch and HIST["lows"] is not None and (now - HIST["ts"]) < 60:
+        return HIST
+
+    binance_1h = csv_path("binance", COIN + "USDT", "1h")
+    yahoo_1d = csv_path("yahoo", COIN + "-USD", "1d")
 
     if force_fetch:
         try:
-            fetch_binance(COIN + "USDT", "1h", binance_csv)
+            fetch_binance(COIN + "USDT", "1h", binance_1h)
         except Exception as e:
-            log.warning("binance fetch skipped/failed: %s", e)
-        try:
-            fetch_yahoo(COIN + "-USD", yahoo_csv)
-        except Exception as e:
-            log.warning("yahoo fetch skipped/failed: %s", e)
-
-    chosen = None
-    if os.path.exists(binance_csv):
-        chosen = binance_csv
-    elif os.path.exists(yahoo_csv):
-        chosen = yahoo_csv
-    else:
-        try:
-            fetch_binance(COIN + "USDT", "1h", binance_csv)
-            if os.path.exists(binance_csv):
-                chosen = binance_csv
-        except Exception as e:
-            log.warning("initial binance fetch failed: %s", e)
-        if not chosen:
+            log.warning("binance 1h fetch note: %s", e)
+        if not os.path.exists(binance_1h):
             try:
-                fetch_yahoo(COIN + "-USD", yahoo_csv)
-                if os.path.exists(yahoo_csv):
-                    chosen = yahoo_csv
+                fetch_yahoo(COIN + "-USD", yahoo_1d)
             except Exception as e:
-                log.warning("initial yahoo fetch failed: %s", e)
+                log.warning("yahoo 1d fetch note: %s", e)
 
-    if not chosen:
-        return None
-    try:
-        return Bars(chosen)
-    except SystemExit as e:
-        log.warning("OHLC bars unusable (%s): %s", chosen, e)
-        return None
+    t_arr = np.array([], dtype=float)
+    lo_arr = np.array([], dtype=float)
+    hi_arr = np.array([], dtype=float)
+    cl_arr = np.array([], dtype=float)
 
+    chosen = binance_1h if os.path.exists(binance_1h) else (yahoo_1d if os.path.exists(yahoo_1d) else None)
+    if chosen:
+        try:
+            b = Bars(chosen)
+            t_arr = np.asarray(b.t, dtype=float) / 1000.0
+            lo_arr = np.asarray(b.l, dtype=float)
+            hi_arr = np.asarray(b.h, dtype=float)
+            cl_arr = np.asarray(b.c, dtype=float)
+            if len(t_arr) > 0 and (now - t_arr[-1]) < 3600.0:
+                shift = 3600.0 - (now - t_arr[-1])
+                t_arr = t_arr - shift
+        except SystemExit:
+            pass
 
-def refresh_ohlc_cache(force_fetch: bool = False) -> dict[str, Any]:
-    now = time.time()
-    if not force_fetch and OHLC_CACHE["dn"] is not None and (now - OHLC_CACHE["ts"]) < 60:
-        return OHLC_CACHE
-    b = find_or_fetch_ohlc(force_fetch=force_fetch)
-    if b is None:
-        return OHLC_CACHE
-    cfg = ST.get("cfg", DEFAULTS)
-    H = to_bars(str(cfg.get("horizon", "6h")), b.sec)
-    hl_vol = to_bars(str(cfg.get("vol_halflife", "11d")), b.sec)
-    if len(b.c) <= H + 55:
-        return OHLC_CACHE
-    dn, up = excursions(b, H)
-    v = ewma_var(b.c, hl_vol)
-    OHLC_CACHE.update(ts=now, bars=b, sec=b.sec, H=H, dn=dn, up=up, v=v)
-    return OHLC_CACHE
-
-
-def _weighted_emp(vals: np.ndarray, ages: np.ndarray, model: str, lb_bars: int, hl_dec_bars: float) -> Emp:
-    if model == "emp-flat":
-        w = np.ones_like(ages, dtype=float)
-    elif model == "emp-linear":
-        w = np.clip((max(1.0, float(lb_bars)) - ages) / max(1.0, float(lb_bars)), 1e-12, None)
-    elif model == "emp-inverse":
-        w = 1.0 / np.maximum(1.0, ages)
-    else:
-        w = 0.5 ** (ages / max(1.0, float(hl_dec_bars)))
-    return Emp(vals, w)
-
-
-def get_empirical_dist(prob: float, down: bool = True, force_fetch: bool = False) -> float | None:
-    """Return drop/rise fraction touched with target probability `prob` using empirical OHLC."""
-    cache = refresh_ohlc_cache(force_fetch=force_fetch)
-    dn = cache.get("dn")
-    if dn is None:
-        # Fallback from recent ticks if no OHLC CSV yet
-        if len(TICKS) < 15:
-            return None
+    if TICKS:
         pts = list(TICKS)
-        r2 = sum(math.log(b / a) ** 2 for (_, a), (_, b) in zip(pts, pts[1:]))
-        dt = max(pts[-1][0] - pts[0][0], 1.0)
-        sig = math.sqrt(r2 / dt * 3600.0)
-        return max(0.001, min(0.25, -sig * ND.inv_cdf(prob / 2.0)))
+        tt = np.asarray([x[0] for x in pts], dtype=float)
+        pp = np.asarray([x[1] for x in pts], dtype=float)
+        t_arr = np.concatenate([t_arr, tt])
+        lo_arr = np.concatenate([lo_arr, pp])
+        hi_arr = np.concatenate([hi_arr, pp])
+        cl_arr = np.concatenate([cl_arr, pp])
 
-    cfg = ST.get("cfg", DEFAULTS)
-    b: Bars = cache["bars"]
-    H: int = cache["H"]
-    model = str(cfg.get("model", "emp-exp"))
-    lb_bars = min(len(dn), max(30, to_bars(str(cfg.get("lookback", "14d")), b.sec)))
-    hl_dec_bars = max(1.0, float(to_bars(str(cfg.get("decay_halflife", "3d")), b.sec)))
+    valid = np.isfinite(t_arr) & np.isfinite(lo_arr) & np.isfinite(hi_arr) & np.isfinite(cl_arr) & (lo_arr > 0) & (hi_arr > 0)
+    HIST.update(ts=now, t=t_arr[valid], lows=lo_arr[valid], highs=hi_arr[valid], closes=cl_arr[valid])
+    return HIST
 
-    end_i = len(dn)
-    start_i = max(0, end_i - lb_bars)
-    vals = dn[start_i:end_i] if down else cache["up"][start_i:end_i]
-    if len(vals) < 10:
+
+def _prob_from_arrays(level: float, t_slice: np.ndarray, price_slice: np.ndarray, now_t: float, exp_x: float, side: str) -> float:
+    if len(t_slice) == 0 or level <= 0:
+        return 0.0
+    ages = np.maximum(0.0, now_t - t_slice)
+    w = power_decay_weights(ages, exp_x)
+    peak_all = float(np.max(w)) if len(w) > 0 else 1.0
+    if peak_all <= 0:
+        peak_all = 1.0
+    mask = (price_slice <= level) if side == "down" else (price_slice >= level)
+    if not np.any(mask):
+        return 0.0
+    return max(0.0, min(1.0, float(np.max(w[mask])) / peak_all))
+
+
+def _slide_from_arrays(start_px: float, p_want: float, t_slice: np.ndarray, price_slice: np.ndarray, now_t: float, exp_x: float, direction: str) -> float:
+    prev_px = float(start_px)
+    prev_p = _prob_from_arrays(prev_px, t_slice, price_slice, now_t, exp_x, direction)
+    step_frac = 0.001
+    for k in range(1, 1000):
+        cur_px = start_px * ((1.0 - step_frac) ** k) if direction == "down" else start_px * ((1.0 + step_frac) ** k)
+        if cur_px <= 0:
+            break
+        cur_p = _prob_from_arrays(cur_px, t_slice, price_slice, now_t, exp_x, direction)
+        if abs(cur_p - p_want) < 1e-6:
+            return float(cur_px)
+        if (prev_p >= p_want >= cur_p) or (prev_p <= p_want <= cur_p):
+            span = abs(cur_p - prev_p)
+            if span > 1e-12:
+                frac = abs(p_want - prev_p) / span
+                return float(prev_px + frac * (cur_px - prev_px))
+            return float(cur_px)
+        prev_px, prev_p = cur_px, cur_p
+    return float(prev_px)
+
+
+def fit_power_x() -> dict[str, Any]:
+    """Minimize mean |actual - expected| over x in [0.0, 0.2, ..., 2.0] using 100 samples per candidate.
+    Prints the error for every candidate x and the breakdown for the best x.
+    """
+    h = load_history(force_fetch=False)
+    t_arr = h.get("t")
+    lo_arr = h.get("lows")
+    cl_arr = h.get("closes")
+    if t_arr is None or len(t_arr) < 150:
+        print("Calibration skipped: insufficient OHLC history; using default x=1.0.")
+        return CALIBRATION
+
+    n = len(t_arr)
+    fwd_bars = min(720, max(24, n // 6))
+    start_min = max(40, n // 5)
+    start_max = n - fwd_bars - 2
+    if start_max <= start_min:
+        start_min = max(10, n // 6)
+        fwd_bars = max(12, (n - start_min) // 2)
+        start_max = n - fwd_bars - 2
+
+    # 100 samples per candidate
+    n_samples = min(100, max(10, start_max - start_min + 1))
+    test_idx = np.linspace(start_min, start_max, num=n_samples, dtype=int)
+    future_mins = np.array([float(np.min(lo_arr[i + 1 : i + 1 + fwd_bars])) for i in test_idx], dtype=float)
+    cur_prices = cl_arr[test_idx].astype(float)
+    ref_times = t_arr[test_idx].astype(float)
+
+    targets = [0.25, 0.50, 0.75, 0.90]
+    candidates_x = [round(0.2 * k, 1) for k in range(11)]  # 0.0, 0.2, ..., 2.0
+
+    best_x = 1.0
+    best_err = float("inf")
+    best_rows: list[dict[str, float]] = []
+    cand_summary: list[dict[str, float]] = []
+
+    print("\n=== Fitting Power Decay w(h) = 1 / h**x (100 samples per candidate) ===")
+    print("    x      Mean |Actual - Expected|")
+
+    for cand_x in candidates_x:
+        rows: list[dict[str, float]] = []
+        errs: list[float] = []
+        for p_exp in targets:
+            hits = 0
+            total = 0
+            for k_i, idx in enumerate(test_idx):
+                p_cur = float(cur_prices[k_i])
+                if p_cur <= 0:
+                    continue
+                lvl = _slide_from_arrays(p_cur, p_exp, t_arr[: idx + 1], lo_arr[: idx + 1], float(ref_times[k_i]), cand_x, "down")
+                total += 1
+                if future_mins[k_i] <= lvl:
+                    hits += 1
+            if total > 0:
+                p_act = hits / total
+                err = abs(p_act - p_exp)
+                errs.append(err)
+                rows.append({"expected": p_exp, "actual": p_act, "error": err, "samples": float(total)})
+
+        mean_err = float(np.mean(errs)) if errs else float("inf")
+        cand_summary.append({"x": cand_x, "mean_err": mean_err})
+        print(f"   {cand_x:4.1f}            {mean_err * 100:6.2f}%")
+
+        if mean_err < best_err:
+            best_err = mean_err
+            best_x = cand_x
+            best_rows = rows
+
+    CALIBRATION.update(x=best_x, rows=best_rows, candidates=cand_summary, mean_err=best_err)
+
+    print(f"\n=== Best x = {best_x:.1f} | Mean |Actual - Expected| = {best_err * 100:.2f}% ===")
+    print("  Expected P   Actual Fill P    Diff (Act - Exp)   Samples")
+    for r in best_rows:
+        diff = r["actual"] - r["expected"]
+        print(f"     {r['expected'] * 100:6.1f}%         {r['actual'] * 100:6.1f}%           {diff * 100:+6.1f}%        {int(r['samples']):4d}")
+    print()
+
+    return CALIBRATION
+
+
+def level_probability(level: float, side: str = "down") -> float:
+    """Compute decay-weighted probability of price level `level` using fitted exponent x."""
+    h = load_history(force_fetch=False)
+    t_arr = h.get("t")
+    if t_arr is None or len(t_arr) == 0 or level <= 0:
+        return 0.0
+    exp_x = float(CALIBRATION["x"])
+    price_arr = h["lows"] if side == "down" else h["highs"]
+    return _prob_from_arrays(float(level), t_arr, price_arr, time.time(), exp_x, side)
+
+
+def slide_line_for_prob(start_price: float, target_prob: float, direction: str) -> float | None:
+    """Slide a price line down ('down') or up ('up') from `start_price` until level_probability
+    reaches `target_prob` or two adjacent levels sit on opposite sides of `target_prob`.
+    """
+    h = load_history(force_fetch=False)
+    t_arr = h.get("t")
+    if t_arr is None or len(t_arr) == 0 or start_price <= 0:
         return None
-    ages = (end_i - np.arange(start_i, end_i)).astype(float)
-    emp = _weighted_emp(vals, ages, model, lb_bars, hl_dec_bars)
-    d = emp.dist(prob)
-    return max(0.0005, min(0.35, float(d)))
+    p_want = max(0.001, min(0.999, float(target_prob)))
+    exp_x = float(CALIBRATION["x"])
+    price_arr = h["lows"] if direction == "down" else h["highs"]
+    return _slide_from_arrays(float(start_price), p_want, t_arr, price_arr, time.time(), exp_x, direction)
 
 
-def get_touch_probability(drop_frac: float, force_fetch: bool = False) -> float:
-    """Estimate probability that `drop_frac` is touched over horizon using empirical OHLC."""
-    if drop_frac <= 0:
-        return 1.0
-    cache = refresh_ohlc_cache(force_fetch=force_fetch)
-    dn = cache.get("dn")
-    if dn is None:
-        return 0.5
-    cfg = ST.get("cfg", DEFAULTS)
-    b: Bars = cache["bars"]
-    model = str(cfg.get("model", "emp-exp"))
-    lb_bars = min(len(dn), max(30, to_bars(str(cfg.get("lookback", "14d")), b.sec)))
-    hl_dec_bars = max(1.0, float(to_bars(str(cfg.get("decay_halflife", "3d")), b.sec)))
-
-    end_i = len(dn)
-    start_i = max(0, end_i - lb_bars)
-    vals = dn[start_i:end_i]
-    if len(vals) < 10:
-        return 0.5
-    ages = (end_i - np.arange(start_i, end_i)).astype(float)
-    emp = _weighted_emp(vals, ages, model, lb_bars, hl_dec_bars)
-    return float(emp.prob(drop_frac))
-
-
-# ---- ladder & rescue mathematics ----
-def solve_rescue(E1: float, S1: float, stop_px: float, lev: float, E0: float, P0: float) -> tuple[float, float] | None:
-    """Compute (rescue_price, rescue_size) so returning to P0 restores E0 (fees included)."""
-    lp = lev * HEADROOM
-
-    def eq_at_p0(r: float) -> tuple[float, float]:
-        er = E1 + S1 * (r - stop_px)
-        s2 = max(0.0, lp * er / max(r, 1e-9) - S1)
-        back = er - MAKER_FEE * s2 * r + (S1 + s2) * (P0 - r)
-        return s2, back
-
-    hi, lo = stop_px, stop_px * 0.25
-    if eq_at_p0(hi)[1] >= E0:
-        return hi, eq_at_p0(hi)[0]
-    if eq_at_p0(lo)[1] < E0:
+# ---- rescue-first stop & TP calculation (exact recovery link to P0 / E0) ----
+def solve_rescue_and_stop(price: float, eq: float, pos: float) -> dict[str, Any] | None:
+    if pos <= 0:
         return None
-    for _ in range(60):
-        mid = (lo + hi) / 2.0
-        if eq_at_p0(mid)[1] >= E0:
-            lo = mid
-        else:
-            hi = mid
-    s2, back = eq_at_p0(lo)
-    if s2 <= 0 or back < 0.98 * E0:
-        return None
-    return lo, s2
-
-
-def make_plan(price: float, eq: float, pos: float, force_fetch: bool = False) -> dict[str, Any] | None:
-    """Choose tightest stop whose rescue gap >= 70% empirical drop distance, plus TP."""
     cfg = ST["cfg"]
     lev = min(float(cfg["lev"]), float(X["maxlev"]))
-    entry = float(ST["avg"] or price)
-    E0 = float(ST["E0"] or eq)
-    P0 = float(ST["P0"] or entry)
-    dp = get_empirical_dist(float(cfg["prob"]), down=True, force_fetch=force_fetch)
-    if dp is None or pos <= 0:
+    lp = lev * HEADROOM
+    prob_r = float(cfg["prob_rescue"])
+    prob_tp = float(cfg["prob_tp"])
+    entry = float(ST.get("avg") or price)
+    E0 = float(ST.get("E0") or eq)
+    P0 = float(ST.get("P0") or entry)
+
+    r_px = slide_line_for_prob(min(price, entry), prob_r, direction="down")
+    if r_px is None or r_px <= 0:
         return None
 
     D = eq - pos * (price - entry)
-    hi = min(entry, price) * (1.0 - float(cfg["min_stop"]))
-    lo = entry * (1.0 - 0.8 / max(lev, 1.0))
-    if lo >= hi:
-        lo = hi * 0.9
 
-    def at(s: float) -> dict[str, Any] | None:
+    def recovery_diff(s: float) -> tuple[float, float, float]:
         e1 = D + pos * (s - entry) - TAKER_FEE * pos * s
-        if e1 <= 0.1 * E0:
-            return None
-        res = solve_rescue(e1, 0.0, s, lev, E0, P0)
-        if not res:
-            return None
-        r_px, r_sz = res
-        gap = (s - r_px) / max(s, 1e-9)
-        return {"stop": s, "E1": e1, "r": r_px, "S2": r_sz, "gap": gap}
+        if e1 <= 0.05 * E0:
+            return e1, 0.0, -E0
+        s2 = max(0.0, lp * e1 / max(r_px, 1e-9))
+        eq_at_p0 = e1 - MAKER_FEE * s2 * r_px + s2 * (P0 - r_px)
+        return e1, s2, eq_at_p0 - E0
 
-    cands = [at(hi + (lo - hi) * k / 80.0) for k in range(81)]
-    good = [k for k, c in enumerate(cands) if c and c["gap"] >= dp]
-    weak = False
-    if good:
-        k = good[0]
-        c = cands[k]
-        assert c is not None
-        if k > 0:
-            a, b = hi + (lo - hi) * (k - 1) / 80.0, c["stop"]
-            for _ in range(30):
-                m = (a + b) / 2.0
-                cm = at(m)
-                if cm and cm["gap"] >= dp:
-                    b, c = m, cm
-                else:
-                    a = m
+    hi = min(entry, price) * (1.0 - float(cfg.get("min_stop", DEFAULTS["min_stop"])))
+    lo = max(r_px * 1.001, entry * (1.0 - 0.85 / max(lev, 1.0)))
+
+    if lo >= hi:
+        stop_px = hi
+        e1, s2, _ = recovery_diff(stop_px)
     else:
-        valid = [c for c in cands if c]
-        weak = True
-        if valid:
-            c = max(valid, key=lambda x: x["gap"])
+        f_hi = recovery_diff(hi)[2]
+        f_lo = recovery_diff(lo)[2]
+        if f_hi * f_lo <= 0:
+            a, b = lo, hi
+            for _ in range(50):
+                mid = 0.5 * (a + b)
+                if recovery_diff(mid)[2] >= 0:
+                    b = mid
+                else:
+                    a = mid
+            stop_px = 0.5 * (a + b)
         else:
-            c = {"stop": lo, "E1": None, "r": None, "S2": 0.0, "gap": 0.0}
+            grid = np.linspace(lo, hi, 81)
+            best_s = float(hi)
+            best_gap = float("inf")
+            for cand_s in grid:
+                e1_c, s2_c, diff_c = recovery_diff(float(cand_s))
+                if e1_c > 0.05 * E0 and abs(diff_c) < best_gap:
+                    best_gap = abs(diff_c)
+                    best_s = float(cand_s)
+            stop_px = best_s
+        e1, s2, _ = recovery_diff(stop_px)
 
-    tp_px, tp_sz = None, 0.0
-    if int(ST.get("level", 0)) > 0 or float(cfg.get("tp_gain", 0.0)) > 0:
-        gain_mult = float(cfg["tp_margin"]) if int(ST.get("level", 0)) > 0 else float(cfg["tp_gain"])
-        target_eq = E0 * (1.0 + gain_mult)
-        raw_tp = entry + (target_eq - D) / pos
-        tp_px = max(raw_tp, price * 1.001)
-        et = D + pos * (tp_px - entry)
-        tp_sz = floor_dec(max(0.0, pos - et / tp_px))
+    s2_f = floor_dec(max(0.0, lp * max(e1, 0.0) / max(r_px, 1e-9)))
+
+    tp_px = slide_line_for_prob(max(price, entry), prob_tp, direction="up")
+    if tp_px is None or tp_px <= price * 1.0005:
+        tp_px = float(price * 1.01)
+
+    et = D + pos * (tp_px - entry)
+    tp_sz = floor_dec(max(0.0, pos - (et / max(tp_px, 1e-9))))
 
     return {
-        **c,
-        "weak": weak,
-        "dp": dp,
+        "stop": float(stop_px),
         "stop_sz": floor_dec(pos),
-        "S2": floor_dec(c["S2"]) if c.get("r") else 0.0,
-        "tp": tp_px,
+        "E1": float(e1),
+        "r": float(r_px),
+        "S2": s2_f,
+        "tp": float(tp_px),
         "tp_sz": tp_sz,
+        "p_last": level_probability(price, side="down"),
+        "p_stop": level_probability(stop_px, side="down"),
+        "p_rescue": level_probability(r_px, side="down"),
+        "p_tp": level_probability(tp_px, side="up"),
     }
 
 
@@ -451,7 +482,7 @@ class SimExchange:
     def limit(self, buy: bool, px: float, size: float, ro: bool) -> str | None:
         if size <= 0:
             return None
-        if buy:
+        if buy and not ro:
             _, _, _, avail = self.account()
             req_margin = (size * px) / max(float(ST["cfg"]["lev"]), 1.0)
             if req_margin > avail * 1.001:
@@ -624,9 +655,7 @@ def set_leverage(lev: float) -> bool:
     for cross in (True, False):
         res = send({"type": "updateLeverage", "asset": X["idx"], "isCross": cross, "leverage": lev_i}, EX.key)
         if res.get("status") == "ok":
-            log.info("set leverage %dx (%s)", lev_i, "cross" if cross else "isolated")
             return True
-    log.warning("failed to set leverage %dx", lev_i)
     return False
 
 
@@ -645,10 +674,7 @@ def sync_order(name: str, want: dict[str, Any] | None, force: bool = False) -> b
         if not EX.cancel(cur["oid"]):
             return False
         ST["orders"].pop(name, None)
-    if want["kind"] == "stop":
-        oid = EX.stop(want["px"], want["sz"])
-    else:
-        oid = EX.limit(want["buy"], want["px"], want["sz"], want["ro"])
+    oid = EX.stop(want["px"], want["sz"]) if want["kind"] == "stop" else EX.limit(want["buy"], want["px"], want["sz"], want["ro"])
     if oid is None:
         return False
     ST["orders"][name] = {**want, "oid": oid, "t": time.time()}
@@ -656,8 +682,7 @@ def sync_order(name: str, want: dict[str, Any] | None, force: bool = False) -> b
     return True
 
 
-def place_stop_and_rescue(plan: dict[str, Any], eq: float, pos: float) -> None:
-    """Place the stop order and attempt to place the rescue order (deferring if margin blocks it)."""
+def place_stop_and_rescue(plan: dict[str, Any]) -> None:
     stop_ok = sync_order("stop", {"kind": "stop", "buy": False, "px": plan["stop"], "sz": plan["stop_sz"], "ro": True})
     if not stop_ok:
         return
@@ -669,7 +694,6 @@ def place_stop_and_rescue(plan: dict[str, Any], eq: float, pos: float) -> None:
             if "margin" in str(e).lower():
                 ST["rescue_pending_stop"] = True
                 ST["note"] = "rescue deferred until stop triggers (margin tight)"
-                log.info("rescue order deferred until stop triggers: %s", e)
             else:
                 raise
     else:
@@ -709,7 +733,6 @@ def switch_to_one_x(price: float, eq: float, pos: float, reason: str) -> None:
                 d["cash"] += (price - d["avg"]) * trim_sz - fee
                 d["pos"] = max(0.0, d["pos"] - trim_sz)
     ST.update(phase="one_x", plan=None, note=reason)
-    log.info("switched to 1x mode: %s", reason)
 
 
 def on_fill(f: dict[str, Any], eq: float, pos: float) -> None:
@@ -733,48 +756,27 @@ def on_fill(f: dict[str, Any], eq: float, pos: float) -> None:
 
     if name == "entry" and full:
         ST["orders"].pop("entry", None)
-        ctx = ST.get("enter_ctx") or {"then": "long"}
-        if ctx.get("then") == "long":
-            ST.update(
-                phase="long",
-                level=0,
-                E0=eq,
-                P0=f["px"],
-                plan=None,
-                projected_ladder=build_ladder(
-                    f["px"], eq, lev,
-                    get_empirical_dist(float(cfg["prob"]), True) or 0.03,
-                    rescues=4,
-                    min_stop=float(cfg["min_stop"]),
-                ),
-                note="initial long filled; computing 70% rescue stop",
-            )
-        else:
-            switch_to_one_x(f["px"], eq, pos, "1x entry complete")
+        ST.update(phase="long", level=0, E0=eq, P0=f["px"], plan=None, note="initial long filled")
 
     elif name == "stop" and full:
         ST["orders"].pop("stop", None)
         sync_order("tp", None)
-        E0 = float(ST.get("E0") or eq)
-        P0 = float(ST.get("P0") or f["px"])
-        res = solve_rescue(eq, pos, f["px"], lev, E0, P0)
-        if not res:
-            switch_to_one_x(f["px"], eq, pos, "give up: no viable rescue back to E0")
+        r_px = slide_line_for_prob(f["px"], float(cfg["prob_rescue"]), direction="down")
+        if r_px is None or r_px <= 0:
+            switch_to_one_x(f["px"], eq, pos, "give up: no rescue level found -> 1x")
             return
-        r_px, r_sz = res
-        r_sz = floor_dec(r_sz)
-        drop_now = max(0.0, (f["px"] - r_px) / max(f["px"], 1e-9))
-        p_fill = get_touch_probability(drop_now)
-        if p_fill < float(cfg["giveup"]) or r_sz * r_px < MIN_ORDER:
-            switch_to_one_x(f["px"], eq, pos, f"give up: rescue P(fill) {p_fill:.1%} < giveup")
+        p_r = level_probability(r_px, side="down")
+        r_sz_f = floor_dec(max(0.0, lev * HEADROOM * max(eq, 0.0) / max(r_px, 1e-9) - pos))
+        if p_r < float(cfg["giveup"]) or r_sz_f * r_px < MIN_ORDER:
+            switch_to_one_x(f["px"], eq, pos, f"give up: rescue prob {p_r:.1%} < giveup -> 1x")
             return
         ST.update(
             phase="rescue",
             rescue_pending_stop=False,
-            plan={"stop": f["px"], "r": r_px, "S2": r_sz, "gap": drop_now, "p_fill": p_fill},
-            note=f"stop triggered; rescue placed at {r_px:.1f} (P={p_fill:.0%})",
+            plan={"stop": f["px"], "r": r_px, "S2": r_sz_f, "p_rescue": p_r},
+            note=f"stop triggered; rescue at {r_px:.1f}",
         )
-        sync_order("rescue", {"kind": "limit", "buy": True, "px": r_px, "sz": r_sz, "ro": False}, force=True)
+        sync_order("rescue", {"kind": "limit", "buy": True, "px": r_px, "sz": r_sz_f, "ro": False}, force=True)
 
     elif name == "rescue" and full:
         ST["orders"].pop("rescue", None)
@@ -783,46 +785,30 @@ def on_fill(f: dict[str, Any], eq: float, pos: float) -> None:
 
     elif name == "tp" and full:
         ST["orders"].pop("tp", None)
-        switch_to_one_x(f["px"], eq, pos, "take-profit reached; locked at 1x")
+        switch_to_one_x(f["px"], eq, pos, "TP filled -> 1x")
 
 
-def start_ladder_cycle(price: float, eq: float, pos: float, force_first_start: bool = False) -> None:
+def start_ladder_cycle(price: float, eq: float, pos: float) -> None:
     cfg = ST["cfg"]
     lev = min(float(cfg["lev"]), float(X["maxlev"]))
     set_leverage(lev)
-
-    if not ST.get("initialized"):
-        ST["initialized"] = True
-        if EX.live:
-            target_eq = eq
-        else:
-            target_eq = SIM_START
-    else:
-        target_eq = eq
+    target_eq = SIM_START if (not EX.live and not ST.get("initialized")) else eq
+    ST["initialized"] = True
 
     if pos > 0:
-        ST.update(
-            phase="long",
-            level=int(ST.get("level", 0)),
-            E0=float(ST.get("E0") or eq),
-            P0=float(ST.get("P0") or ST.get("avg") or price),
-            plan=None,
-            note="active position attached to ladder",
-        )
+        ST.update(phase="long", level=int(ST.get("level", 0)), E0=float(ST.get("E0") or eq), P0=float(ST.get("P0") or ST.get("avg") or price), plan=None)
         return
-
     if target_eq * lev < MIN_ORDER:
         ST["note"] = "equity too small for minimum order"
         return
-
     ST.update(
         phase="enter",
         level=0,
         E0=target_eq,
         P0=price,
         plan=None,
-        enter_ctx={"lev": lev, "target_eq": target_eq, "then": "long"},
-        note=f"entering at {lev:.0f}x on ${target_eq:.2f}",
+        enter_ctx={"lev": lev, "target_eq": target_eq},
+        note=f"entering at {lev:.0f}x",
     )
 
 
@@ -837,33 +823,28 @@ def apply_pending_actions(price: float, eq: float, pos: float) -> None:
         ST.update(fresh_state())
         EX.d = ST.setdefault("sim", EX.d)
         TRADES.clear()
-        start_ladder_cycle(price, SIM_START, 0.0, force_first_start=True)
+        start_ladder_cycle(price, SIM_START, 0.0)
         return
 
     if "cfg" in pend:
         old_cfg = dict(ST["cfg"])
         new_cfg = {**old_cfg, **pend["cfg"]}
         lev_changed = abs(float(new_cfg["lev"]) - float(old_cfg["lev"])) > 1e-9
-        strategy_changed = any(
+        params_changed = any(
             new_cfg[k] != old_cfg[k]
-            for k in ("prob", "horizon", "lookback", "decay_halflife", "vol_halflife", "model", "giveup", "min_stop", "tp_gain", "tp_margin")
+            for k in ("prob_rescue", "prob_tp", "giveup", "min_stop")
         )
         ST["cfg"] = new_cfg
-        OHLC_CACHE["ts"] = 0.0
 
         if lev_changed:
-            log.info("leverage changed from %sx to %sx: closing position and reopening", old_cfg["lev"], new_cfg["lev"])
             EX.close_all()
             ST.update(phase="idle", plan=None, pos=0.0, avg=0.0, note="leverage changed; reopening")
             start_ladder_cycle(price, EX.account()[0], 0.0)
-        elif strategy_changed:
-            log.info("strategy config changed: cancelling stop/rescue and replanning")
+        elif params_changed:
             sync_order("stop", None)
             sync_order("rescue", None)
             sync_order("tp", None)
             ST["plan"] = None
-            if ST["phase"] == "long":
-                ST["note"] = "config changed; recalculating stop and rescue"
 
     if pend.get("start_ladder"):
         start_ladder_cycle(price, eq, pos)
@@ -874,23 +855,20 @@ def step_machine(price: float, eq: float, pos: float, now: float) -> None:
     lev = min(float(cfg["lev"]), float(X["maxlev"]))
 
     if not ST.get("initialized") and (cfg.get("auto_start") or not EX.live):
-        start_ladder_cycle(price, eq, pos, force_first_start=True)
+        start_ladder_cycle(price, eq, pos)
 
     ph = ST.get("phase", "idle")
     if ph == "idle":
         return
 
     if ph == "enter":
-        ctx = ST.get("enter_ctx") or {"lev": lev, "target_eq": eq, "then": "long"}
+        ctx = ST.get("enter_ctx") or {"lev": lev, "target_eq": eq}
         use_eq = float(ctx.get("target_eq") or eq)
         use_lev = min(float(ctx.get("lev") or lev), float(X["maxlev"]))
-        notional = use_lev * HEADROOM * use_eq
-        sz = floor_dec(max(0.0, (notional / max(price, 1e-9)) - pos))
+        sz = floor_dec(max(0.0, (use_lev * HEADROOM * use_eq / max(price, 1e-9)) - pos))
         if sz * price < MIN_ORDER:
             if pos > 0:
                 ST.update(phase="long", level=0, E0=eq, P0=price, plan=None)
-            else:
-                ST["note"] = "order size below exchange minimum ($10)"
             return
         cur = ST["orders"].get("entry")
         if not cur or (now - cur.get("t", 0.0)) > 60.0 or abs(cur.get("px", price) / price - 1.0) > 0.002:
@@ -901,22 +879,12 @@ def step_machine(price: float, eq: float, pos: float, now: float) -> None:
             ST.update(phase="idle", plan=None, note="position closed")
             return
         if ST.get("plan") is None or cfg.get("recalc_on_ohlc", True):
-            new_plan = make_plan(price, eq, pos)
+            new_plan = solve_rescue_and_stop(price, eq, pos)
             if new_plan is not None:
                 ST["plan"] = new_plan
-                if not ST.get("projected_ladder"):
-                    ST["projected_ladder"] = build_ladder(
-                        float(ST.get("P0") or price),
-                        float(ST.get("E0") or eq),
-                        lev,
-                        new_plan["dp"],
-                        rescues=4,
-                        min_stop=float(cfg["min_stop"]),
-                    )
         p = ST.get("plan")
         if p:
-            ST["note"] = "widest affordable stop used (70% gap not reached)" if p.get("weak") else f"70% rescue gap {p['gap']*100:.2f}%"
-            place_stop_and_rescue(p, eq, pos)
+            place_stop_and_rescue(p)
             if p.get("tp") and p.get("tp_sz", 0.0) * p["tp"] >= MIN_ORDER:
                 sync_order("tp", {"kind": "limit", "buy": False, "px": p["tp"], "sz": p["tp_sz"], "ro": True})
             else:
@@ -926,17 +894,16 @@ def step_machine(price: float, eq: float, pos: float, now: float) -> None:
         p = ST.get("plan") or {}
         r_px = p.get("r")
         if not r_px:
-            switch_to_one_x(price, eq, pos, "give up: missing rescue price")
+            switch_to_one_x(price, eq, pos, "give up: missing rescue price -> 1x")
             return
-        drop_now = max(0.0, (price - r_px) / max(price, 1e-9)) if price > r_px else 0.0
-        p_fill = get_touch_probability(drop_now) if cfg.get("recalc_on_ohlc", True) else float(p.get("p_fill", 1.0))
-        p["p_fill"] = p_fill
-        if p_fill < float(cfg["giveup"]):
-            switch_to_one_x(price, eq, pos, f"give up: rescue fill prob {p_fill:.1%} < {float(cfg['giveup'])*100:.0f}%")
+        p_r = level_probability(r_px, side="down")
+        p["p_rescue"] = p_r
+        if p_r < float(cfg["giveup"]):
+            switch_to_one_x(price, eq, pos, f"give up: P(rescue) {p_r:.1%} < giveup -> 1x")
             return
         r_sz = floor_dec(float(p.get("S2") or 0.0))
         if r_sz * r_px < MIN_ORDER:
-            switch_to_one_x(price, eq, pos, "give up: rescue order below minimum size")
+            switch_to_one_x(price, eq, pos, "give up: rescue size below minimum -> 1x")
             return
         sync_order("rescue", {"kind": "limit", "buy": True, "px": r_px, "sz": r_sz, "ro": False})
 
@@ -949,7 +916,7 @@ def tick() -> None:
     now = time.time()
     price = EX.price()
     append_tick(now, price)
-    refresh_ohlc_cache(force_fetch=False)
+    load_history(force_fetch=False)
 
     fills, opened = EX.poll()
     OPEN.clear()
@@ -976,10 +943,21 @@ def tick() -> None:
 
     p = ST.get("plan") or {}
     ph = ST.get("phase")
+    stop_px = p.get("stop") if ph == "long" else None
+    rescue_px = p.get("r") if ph in ("long", "rescue") else None
+    tp_px = p.get("tp") if ph == "long" else None
+
+    probs = {
+        "last": level_probability(price, side="down"),
+        "stop": level_probability(stop_px, side="down") if stop_px else None,
+        "rescue": level_probability(rescue_px, side="down") if rescue_px else None,
+        "tp": level_probability(tp_px, side="up") if tp_px else None,
+    }
+
     lines = {
-        "stop": p.get("stop") if ph == "long" else None,
-        "rescue": p.get("r") if ph in ("long", "rescue") else None,
-        "tp": p.get("tp") if ph == "long" else None,
+        "stop": stop_px,
+        "rescue": rescue_px,
+        "tp": tp_px,
         "P0": ST.get("P0"),
         "avg": ST.get("avg") or None,
     }
@@ -999,10 +977,10 @@ def tick() -> None:
             "P0": ST.get("P0"),
             "realised": ST.get("realised", 0.0),
             "note": ST.get("note", ""),
-            "rescue_pending_stop": ST.get("rescue_pending_stop", False),
+            "probs": probs,
+            "calibration": CALIBRATION,
             "cfg": dict(ST["cfg"]),
             "plan": p,
-            "projected_ladder": ST.get("projected_ladder", []),
             "orders": {k: {"px": v["px"], "sz": v["sz"], "kind": v["kind"]} for k, v in ST["orders"].items()},
             "lines": lines,
             "pts": pts,
@@ -1022,13 +1000,11 @@ def selftest_live() -> bool:
     ok_lim = lim_oid is not None and EX.cancel(lim_oid)
     _, held, _, _ = EX.account()
     ok_close = held <= 0 or EX.ioc(False, floor_dec(held), True)
-    log.info("selftest result: buy=%s stop=%s lim=%s close=%s", ok_buy, ok_stop, ok_lim, ok_close)
     return ok_buy and ok_stop and ok_lim and ok_close
 
 
-# ---- dashboard HTML & HTTP server ----
 DASHBOARD_HTML = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>Probability Ladder v2</title><style>
+<title>Probability Ladder (1 / h^x)</title><style>
 :root{--bg:#fff;--fg:#111;--mut:#666;--card:#f3f3f3}@media(prefers-color-scheme:dark){:root{--bg:#161616;--fg:#eee;--mut:#999;--card:#242424}}
 body{font:15px system-ui,sans-serif;background:var(--bg);color:var(--fg);max-width:860px;margin:1.5rem auto;padding:0 1rem}
 .g{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:.6rem}.c{background:var(--card);border-radius:8px;padding:.7rem}
@@ -1042,26 +1018,26 @@ canvas{width:100%;height:260px;background:var(--card);border-radius:8px}.ban{pad
 <div class=row><button type=button onclick="startLadder()">Start Ladder</button>
 <button type=button id=rst style="display:none" onclick="resetSim()">Reset Sim ($100)</button>
 <span id=msg class=m></span></div>
-<div class=g id=cards style="margin-top:.8rem"></div><p class=m id=status></p>
+<div class=g id=probs style="margin-top:.8rem"></div>
+<div class=g id=cards style="margin-top:.6rem"></div>
+<p class=m id=status></p>
 <canvas id=cv></canvas>
-<h3>Active Orders & Recent Trades</h3><div id=orders></div><div id=trades style="margin-top:.6rem"></div>
-<h3>Configuration</h3>
+<h3>Orders & Trades</h3><div id=orders></div><div id=trades style="margin-top:.6rem"></div>
+<h3>Calibration: Best x (w = 1 / h^x)</h3><div id=cal></div>
+<h3>4 Core Parameters</h3>
 <form id=cfgForm onsubmit="return saveCfg(event)">
-<label>Leverage (changing closes & reopens)</label><input id=lev type=number step=any min=1 max=50>
-<label>Target Rescue Fill Probability (%)</label><input id=prob type=number step=any min=20 max=95>
-<label>Horizon (e.g. 6h, 3d, 90m)</label><input id=horizon type=text>
-<label>Lookback (e.g. 14d, 30d)</label><input id=lookback type=text>
-<label>Decay Halflife (e.g. 3d, 11d)</label><input id=decay type=text>
-<label>Empirical Model</label><select id=model><option value=emp-exp>emp-exp</option><option value=emp-linear>emp-linear</option><option value=emp-inverse>emp-inverse</option><option value=emp-flat>emp-flat</option></select>
-<label>Give-Up Probability Threshold (%)</label><input id=giveup type=number step=any min=1 max=60>
-<label>Min Stop Distance (%)</label><input id=min_stop type=number step=any min=0.1 max=20>
-<label>Recalculate Next Stop/Rescue on Updated OHLC</label><select id=recalc><option value=1>yes (dynamic)</option><option value=0>no (fixed initial plan)</option></select>
-<label>Tick Interval (seconds)</label><input id=step type=number step=1 min=1 max=60>
+<label>1. Leverage</label><input id=lev type=number step=any min=1 max=50>
+<label>2. Prob Rescue (%)</label><input id=prob_rescue type=number step=any min=0.1 max=100>
+<label>3. Prob TP (%)</label><input id=prob_tp type=number step=any min=0.1 max=100>
+<label>4. Give-Up Threshold (%)</label><input id=giveup type=number step=any min=0.1 max=100>
+<label>Recalculate on Updated OHLC</label><select id=recalc><option value=1>yes</option><option value=0>no</option></select>
+<label>Tick Interval (s)</label><input id=step type=number step=1 min=1 max=60>
 <br><button type=submit>Save & Replan</button>
 </form>
 <script>
 let initForm=true;
 const $=id=>document.getElementById(id), fmt=(x,d)=>x==null||Number.isNaN(Number(x))?'-':Number(x).toFixed(d);
+const pct=x=>x==null||Number.isNaN(Number(x))?'-':(Number(x)*100).toFixed(1)+'%';
 const card=(t,v,s)=>'<div class=c><span class=m>'+t+'</span><b>'+v+'</b><span class=m>'+(s||'')+'</span></div>';
 function drawChart(d){
   const c=$('cv'),r=devicePixelRatio||1,w=c.clientWidth,h=260;c.width=w*r;c.height=h*r;
@@ -1083,24 +1059,27 @@ async function poll(){
     $('ban').textContent=d.mode==='live'?'LIVE - Hyperliquid':'SIMULATED';
     $('ban').className='ban '+(d.mode==='live'?'live':'sim');
     $('rst').style.display=d.mode==='live'?'none':'';
-    const p=d.plan||{},l=d.lines||{};
+    const pr=d.probs||{}, l=d.lines||{}, cal=d.calibration||{};
+    $('probs').innerHTML=
+      card('P(Last Price)',pct(pr.last),'px '+fmt(d.price,1))+
+      card('P(Stop)',pct(pr.stop),'stop '+fmt(l.stop,1))+
+      card('P(Rescue)',pct(pr.rescue),'rescue '+fmt(l.rescue,1))+
+      card('P(TP)',pct(pr.tp),'tp '+fmt(l.tp,1));
     $('cards').innerHTML=
-      card('Price',fmt(d.price,1),'')+
       card('Phase / Lvl',(d.phase||'-')+' / L'+(d.level||0),d.note||'')+
       card('Equity','$'+fmt(d.equity,2),'Avail $'+fmt(d.avail,2))+
-      card('Position',fmt(d.pos,5)+' BTC','$'+fmt((d.pos||0)*(d.price||0),2))+
-      card('Stop',l.stop?fmt(l.stop,1):'-',l.stop?fmt((l.stop/d.price-1)*100,2)+'%':'')+
-      card('Rescue',l.rescue?fmt(l.rescue,1):'-',p.gap?fmt(p.gap*100,2)+'% gap'+(d.rescue_pending_stop?' (on stop)':''):'');
-    $('status').textContent='Updated '+new Date(d.ts*1000).toLocaleTimeString()+' | Model: '+(d.cfg&&d.cfg.model);
+      card('Position',fmt(d.pos,5)+' BTC','$'+fmt((d.pos||0)*(d.price||0),2));
+    $('status').textContent='Updated '+new Date(d.ts*1000).toLocaleTimeString()+' | Fitted x = '+fmt(cal.x,1)+' (mean err '+pct(cal.mean_err)+')';
     drawChart(d);
     const ordRows=Object.entries(d.orders||{}).map(([k,o])=>'<tr><td>'+k+'</td><td>'+o.kind+'</td><td>'+fmt(o.sz,5)+'</td><td>'+fmt(o.px,1)+'</td></tr>').join('');
     $('orders').innerHTML='<table><tr><th>name</th><th>kind</th><th>size</th><th>price</th></tr>'+(ordRows||'<tr><td colspan=4>no open orders</td></tr>')+'</table>';
     const trRows=(d.trades||[]).map(t=>'<tr><td>'+new Date(t.t*1000).toLocaleTimeString()+'</td><td>'+(t.side==='B'?'BUY ':'SELL ')+t.name+'</td><td>'+fmt(t.sz,5)+'</td><td>'+fmt(t.px,1)+'</td><td>'+fmt(t.pnl,4)+'</td></tr>').join('');
     $('trades').innerHTML='<table><tr><th>time</th><th>side/name</th><th>size</th><th>price</th><th>pnl $</th></tr>'+(trRows||'<tr><td colspan=5>no fills yet</td></tr>')+'</table>';
+    const calRows=(cal.rows||[]).map(r=>'<tr><td>'+pct(r.expected)+'</td><td>'+pct(r.actual)+'</td><td>'+((r.actual-r.expected)*100).toFixed(1)+'%</td><td>'+r.samples+'</td></tr>').join('');
+    $('cal').innerHTML='<table><tr><th>Expected P</th><th>Actual Fill P</th><th>Diff</th><th>Samples</th></tr>'+(calRows||'<tr><td colspan=4>no calibration rows</td></tr>')+'</table>';
     if(initForm&&d.cfg){
-      $('lev').value=d.cfg.lev;$('prob').value=fmt(d.cfg.prob*100,0);$('horizon').value=d.cfg.horizon;
-      $('lookback').value=d.cfg.lookback;$('decay').value=d.cfg.decay_halflife;$('model').value=d.cfg.model;
-      $('giveup').value=fmt(d.cfg.giveup*100,0);$('min_stop').value=fmt(d.cfg.min_stop*100,2);
+      $('lev').value=d.cfg.lev;$('prob_rescue').value=fmt(d.cfg.prob_rescue*100,1);
+      $('prob_tp').value=fmt(d.cfg.prob_tp*100,1);$('giveup').value=fmt(d.cfg.giveup*100,1);
       $('recalc').value=d.cfg.recalc_on_ohlc?1:0;$('step').value=d.cfg.step;initForm=false;
     }
   }catch(e){$('status').textContent='waiting for server...'}
@@ -1109,7 +1088,7 @@ async function startLadder(){const r=await fetch('/api/start',{method:'POST'});$
 async function resetSim(){if(!confirm('Reset simulation to $100?'))return;const r=await fetch('/api/reset',{method:'POST'});$('msg').textContent=r.ok?'reset':(await r.text())}
 async function saveCfg(e){
   e.preventDefault();
-  const body={lev:+$('lev').value,prob:+$('prob').value/100,horizon:$('horizon').value.trim(),lookback:$('lookback').value.trim(),decay_halflife:$('decay').value.trim(),model:$('model').value,giveup:+$('giveup').value/100,min_stop:+$('min_stop').value/100,recalc_on_ohlc:$('recalc').value==='1',step:+$('step').value};
+  const body={lev:+$('lev').value,prob_rescue:+$('prob_rescue').value/100,prob_tp:+$('prob_tp').value/100,giveup:+$('giveup').value/100,recalc_on_ohlc:$('recalc').value==='1',step:+$('step').value};
   const r=await fetch('/api/config',{method:'POST',body:JSON.stringify(body)});
   $('msg').textContent=r.ok?'saved & replanned':(await r.text());return false;
 }
@@ -1132,7 +1111,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if hmac.compare_digest(got.encode("utf-8"), PASSWORD.encode("utf-8")):
             return True
         self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Basic realm="ladder2"')
+        self.send_header("WWW-Authenticate", 'Basic realm="ladder_power"')
         self.end_headers()
         return False
 
@@ -1176,25 +1155,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 d = json.loads(raw.decode("utf-8"))
                 c = {
                     "lev": float(d["lev"]),
-                    "prob": float(d["prob"]),
-                    "horizon": str(d["horizon"]),
-                    "lookback": str(d["lookback"]),
-                    "decay_halflife": str(d["decay_halflife"]),
-                    "model": str(d["model"]),
+                    "prob_rescue": float(d["prob_rescue"]),
+                    "prob_tp": float(d["prob_tp"]),
                     "giveup": float(d["giveup"]),
-                    "min_stop": float(d["min_stop"]),
                     "recalc_on_ohlc": bool(d["recalc_on_ohlc"]),
                     "step": int(d["step"]),
                 }
                 assert 1.0 <= c["lev"] <= float(X["maxlev"])
-                assert 0.1 <= c["prob"] <= 0.99
-                assert c["model"] in MODELS
-                assert 0.005 <= c["giveup"] < c["prob"]
-                assert 0.0005 <= c["min_stop"] <= 0.25
+                assert 0.001 <= c["prob_rescue"] <= 1.0
+                assert 0.001 <= c["prob_tp"] <= 1.0
+                assert 0.001 <= c["giveup"] <= 1.0
                 assert 1 <= c["step"] <= 60
-                to_bars(c["horizon"], 3600.0)
-                to_bars(c["lookback"], 3600.0)
-                to_bars(c["decay_halflife"], 3600.0)
             except Exception as e:
                 self.send_bytes(400, f"invalid config: {e}".encode("utf-8"), "text/plain")
                 return
@@ -1212,7 +1183,7 @@ def main() -> None:
         sys.exit("Pass either --simulated or --hyperliquid")
 
     MODE = "live" if live else "sim"
-    STATE_FILE = os.path.join(DIR, f"ladder2_state_{MODE}.json")
+    STATE_FILE = os.path.join(DIR, f"ladder_power_{MODE}.json")
     TRADES_FILE = os.path.join(DIR, f"trades_{MODE}.jsonl")
     TICKS_FILE = os.path.join(DIR, "ticks.jsonl")
 
@@ -1242,11 +1213,12 @@ def main() -> None:
         if o.get("oid") is not None:
             NAMES[o["oid"]] = name
 
-    refresh_ohlc_cache(force_fetch=True)
+    load_history(force_fetch=True)
+    fit_power_x()
 
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), DashboardHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    log.info("Dashboard listening on http://0.0.0.0:%d (%s)", PORT, MODE)
+    log.info("Dashboard running on http://0.0.0.0:%d (%s)", PORT, MODE)
 
     while True:
         try:
