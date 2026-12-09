@@ -20,4 +20,4 @@ EXPOSE 8000
 # non-root user could not write /data/hedge.json. The old CMD also served /data
 # over plain HTTP, which would have exposed the state file; hedge.py now serves
 # its own password-protected panel.
-CMD ["python", "hedge.py --hyperliquid"]
+CMD ["python", "hedge.py", "--hyperliquid"]
